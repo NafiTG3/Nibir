@@ -158,6 +158,9 @@ android {
     defaultConfig {
         minSdk 23
 
+        buildConfigField "String", "SUPABASE_URL", "\"" + (System.getenv("SUPABASE_URL") ?: (project.findProperty("SUPABASE_URL") ?: "")) + "\""
+        buildConfigField "String", "SUPABASE_ANON_KEY", "\"" + (System.getenv("SUPABASE_ANON_KEY") ?: (project.findProperty("SUPABASE_ANON_KEY") ?: "")) + "\""
+
         vectorDrawables.generatedDensities = ['mdpi', 'hdpi', 'xhdpi', 'xxhdpi']
 
         multiDexEnabled true

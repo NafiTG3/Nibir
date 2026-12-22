@@ -5,6 +5,9 @@ on:
   push:
     branches: [ci-apk-build, main]
 
+permissions:
+  contents: write
+
 concurrency:
   group: build-apk-${{ github.ref }}
   cancel-in-progress: true
@@ -34,9 +37,25 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Build universal release APK
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
           chmod +x gradlew
-          ./gradlew :TMessagesProj_App:assembleAfatRelease --no-daemon --stacktrace
+          set -o pipefail
+          ./gradlew :TMessagesProj_App:assembleAfatRelease --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Save error summary to ci-logs branch
+        if: failure()
+        run: |
+          mkdir -p /tmp/ci && { echo "== errors =="; grep -nE "error:|FAILED|What went wrong|Execution failed|Could not|not found|undefined reference" build.log | head -60; echo; echo "== tail =="; tail -80 build.log; } > /tmp/ci/build-error.txt
+          git config user.name "ci"; git config user.email "ci@users.noreply.github.com"
+          git fetch origin ci-logs || true
+          git checkout --orphan ci-logs-tmp
+          git rm -rf . > /dev/null 2>&1 || true
+          cp /tmp/ci/build-error.txt build-error.txt
+          git add build-error.txt && git commit -m "build error log ${{ github.run_id }}"
+          git push -f origin HEAD:ci-logs
 
       - name: Collect APK
         run: |
