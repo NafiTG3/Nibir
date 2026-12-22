@@ -7,15 +7,19 @@ import org.telegram.tgnet.RequestDelegateTimestamp;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
+import org.telegram.tgnet.tl.TL_update;
 
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Locale;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -23,12 +27,15 @@ import java.util.regex.Pattern;
 /**
  * Replaces Telegram's MTProto transport. ConnectionsManager hands every request to handle();
  * the supported ones are answered from Supabase with the same TL objects the UI already expects,
- * everything else gets a plain RPC error. Phase 2 scope: 1:1 text chats.
+ * everything else gets a plain RPC error.
+ * Scope: 1:1 text chats, groups, supergroups, channels, contacts, usernames.
  */
 public class SupabaseTransport {
 
     private static final int MAX_ROWS = 1000;
     private static final int SEQ = 1;
+    private static final String MSG_COLS = "id,sender_id,receiver_id,chat_id,action,text,created_at";
+    private static final String CHAT_COLS = "id,kind,title,about,username,creator_id,created_at";
 
     private static class RpcError extends Exception {
         final int code;
@@ -36,6 +43,17 @@ public class SupabaseTransport {
         RpcError(int code, String text) {
             super(text);
             this.code = code;
+        }
+    }
+
+    /** A user (positive id) or a chat/channel (row of the chats table). */
+    private static class Target {
+        final boolean chat;
+        final long id;
+
+        Target(boolean chat, long id) {
+            this.chat = chat;
+            this.id = id;
         }
     }
 
@@ -93,22 +111,59 @@ public class SupabaseTransport {
         } else if (req instanceof TLRPC.TL_messages_sendMessage) {
             return sendMessage(me, (TLRPC.TL_messages_sendMessage) req);
         } else if (req instanceof TLRPC.TL_messages_readHistory) {
-            return readHistory(account, me, (TLRPC.TL_messages_readHistory) req);
+            TLRPC.TL_messages_readHistory r = (TLRPC.TL_messages_readHistory) req;
+            return readHistory(account, me, target(r.peer, me), r.max_id);
+        } else if (req instanceof TLRPC.TL_channels_readHistory) {
+            TLRPC.TL_channels_readHistory r = (TLRPC.TL_channels_readHistory) req;
+            markChatRead(me, r.channel.channel_id, r.max_id);
+            return new TLRPC.TL_boolTrue();
         } else if (req instanceof TLRPC.TL_updates_getState) {
-            return getState(me);
+            return getState();
         } else if (req instanceof TLRPC.TL_updates_getDifference) {
             return getDifference(me, (TLRPC.TL_updates_getDifference) req);
         } else if (req instanceof TLRPC.TL_contacts_search) {
             return search(me, (TLRPC.TL_contacts_search) req);
+        } else if (req instanceof TLRPC.TL_contacts_getContacts) {
+            return getContacts(me);
         } else if (req instanceof TL_account.checkUsername) {
             return checkUsername(me, ((TL_account.checkUsername) req).username);
         } else if (req instanceof TL_account.updateUsername) {
             return updateUsername(((TL_account.updateUsername) req).username);
+        } else if (req instanceof TLRPC.TL_messages_createChat) {
+            TLRPC.TL_messages_createChat r = (TLRPC.TL_messages_createChat) req;
+            return invited(createChatCommon(me, "group", r.title, "", inputUserIds(r.users, me)));
+        } else if (req instanceof TLRPC.TL_channels_createChannel) {
+            TLRPC.TL_channels_createChannel r = (TLRPC.TL_channels_createChannel) req;
+            return createChatCommon(me, r.broadcast ? "channel" : "supergroup", r.title, r.about, new ArrayList<Long>());
+        } else if (req instanceof TLRPC.TL_messages_getFullChat) {
+            return getFullChat(me, ((TLRPC.TL_messages_getFullChat) req).chat_id);
+        } else if (req instanceof TLRPC.TL_channels_getFullChannel) {
+            return getFullChat(me, ((TLRPC.TL_channels_getFullChannel) req).channel.channel_id);
+        } else if (req instanceof TLRPC.TL_channels_getParticipants) {
+            return getChannelParticipants(me, (TLRPC.TL_channels_getParticipants) req);
+        } else if (req instanceof TLRPC.TL_messages_getChats) {
+            return getChats(me, ((TLRPC.TL_messages_getChats) req).id);
+        } else if (req instanceof TLRPC.TL_channels_getChannels) {
+            ArrayList<Long> ids = new ArrayList<>();
+            for (TLRPC.InputChannel c : ((TLRPC.TL_channels_getChannels) req).id) {
+                ids.add(c.channel_id);
+            }
+            return getChats(me, ids);
+        } else if (req instanceof TLRPC.TL_messages_addChatUser) {
+            TLRPC.TL_messages_addChatUser r = (TLRPC.TL_messages_addChatUser) req;
+            ArrayList<TLRPC.InputUser> one = new ArrayList<>();
+            one.add(r.user_id);
+            addMembers(r.chat_id, inputUserIds(one, me));
+            return invited(emptyUpdates());
+        } else if (req instanceof TLRPC.TL_channels_inviteToChannel) {
+            TLRPC.TL_channels_inviteToChannel r = (TLRPC.TL_channels_inviteToChannel) req;
+            addMembers(r.channel.channel_id, inputUserIds(r.users, me));
+            return invited(emptyUpdates());
         }
         throw new RpcError(400, "METHOD_NOT_SUPPORTED");
     }
 
-    // ------------------------------------------------------------------ requests
+    // ------------------------------------------------------------------ chats and messages
 
     private static TLObject getDialogs(long me, TLRPC.TL_messages_getDialogs req) throws Exception {
         TLRPC.TL_messages_dialogs res = new TLRPC.TL_messages_dialogs();
@@ -121,68 +176,105 @@ public class SupabaseTransport {
             return res;
         }
 
-        JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=id,sender_id,receiver_id,text,created_at"
-                + "&or=(sender_id.eq." + me + ",receiver_id.eq." + me + ")&order=id.desc&limit=" + MAX_ROWS);
+        // Row level security limits this to my 1:1 messages and the chats I am a member of.
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=" + MSG_COLS + "&order=id.desc&limit=" + MAX_ROWS);
 
-        LinkedHashMap<Long, JSONObject> lastByPeer = new LinkedHashMap<>();
+        LinkedHashMap<Long, JSONObject> lastByDialog = new LinkedHashMap<>();
+        Set<Long> chatIds = new HashSet<>();
         for (int i = 0; i < rows.length(); i++) {
             JSONObject m = rows.getJSONObject(i);
-            long peer = peerOf(m, me);
-            if (!lastByPeer.containsKey(peer)) {
-                lastByPeer.put(peer, m);
+            long key = isChatRow(m) ? -m.getLong("chat_id") : peerOf(m, me);
+            if (!lastByDialog.containsKey(key)) {
+                lastByDialog.put(key, m);
+            }
+            if (isChatRow(m)) {
+                chatIds.add(m.getLong("chat_id"));
             }
         }
-        if (lastByPeer.isEmpty()) {
+        if (lastByDialog.isEmpty()) {
             return res;
         }
 
-        Map<Long, Integer> readInbox = new HashMap<>();   // how far I read each peer
-        Map<Long, Integer> readOutbox = new HashMap<>();  // how far each peer read me
+        Map<Long, Integer> readInbox = new HashMap<>();
+        Map<Long, Integer> readOutbox = new HashMap<>();
         loadReadState(me, readInbox, readOutbox);
+        Map<Long, Integer> chatRead = loadChatReadState(me);
+        Map<Long, JSONObject> chats = loadChats(chatIds);
+        Map<Long, Integer> counts = memberCounts(chatIds);
 
         Map<Long, Integer> unread = new HashMap<>();
         for (int i = 0; i < rows.length(); i++) {
             JSONObject m = rows.getJSONObject(i);
-            if (m.getLong("receiver_id") == me && m.getLong("sender_id") != me) {
-                long peer = m.getLong("sender_id");
-                Integer read = readInbox.get(peer);
-                if (m.getInt("id") > (read == null ? 0 : read)) {
-                    Integer c = unread.get(peer);
-                    unread.put(peer, c == null ? 1 : c + 1);
-                }
+            long sender = m.getLong("sender_id");
+            if (sender == me && isChatRow(m)) {
+                continue;
+            }
+            long key;
+            Integer read;
+            if (isChatRow(m)) {
+                key = -m.getLong("chat_id");
+                read = chatRead.get(m.getLong("chat_id"));
+            } else if (m.getLong("receiver_id") == me && sender != me) {
+                key = sender;
+                read = readInbox.get(sender);
+            } else {
+                continue;
+            }
+            if (m.getInt("id") > (read == null ? 0 : read)) {
+                Integer c = unread.get(key);
+                unread.put(key, c == null ? 1 : c + 1);
             }
         }
 
-        for (Map.Entry<Long, JSONObject> e : lastByPeer.entrySet()) {
-            long peer = e.getKey();
+        Set<Long> userIds = new HashSet<>();
+        userIds.add(me);
+        for (Map.Entry<Long, JSONObject> e : lastByDialog.entrySet()) {
+            long key = e.getKey();
             JSONObject m = e.getValue();
-            Integer in = readInbox.get(peer);
-            Integer out = readOutbox.get(peer);
-            TLRPC.Message msg = buildMessage(m, me, in == null ? 0 : in, out == null ? 0 : out);
-
             TLRPC.TL_dialog d = new TLRPC.TL_dialog();
-            d.peer = peerUser(peer);
-            d.top_message = m.getInt("id");
-            d.read_inbox_max_id = in == null ? 0 : in;
-            d.read_outbox_max_id = out == null ? 0 : out;
-            Integer u = unread.get(peer);
-            d.unread_count = u == null ? 0 : u;
             d.notify_settings = new TLRPC.TL_peerNotifySettings();
+            if (isChatRow(m)) {
+                long cid = m.getLong("chat_id");
+                JSONObject c = chats.get(cid);
+                if (c == null) {
+                    continue;
+                }
+                String kind = c.getString("kind");
+                Integer in = chatRead.get(cid);
+                d.peer = chatPeer(kind, cid);
+                d.read_inbox_max_id = in == null ? 0 : in;
+                d.read_outbox_max_id = 0;
+                res.chats.add(buildChat(c, me, counts));
+                res.messages.add(buildMessage(m, me, d.read_inbox_max_id, 0, kind));
+                userIds.add(m.getLong("sender_id"));
+            } else {
+                Integer in = readInbox.get(key);
+                Integer out = readOutbox.get(key);
+                d.peer = peerUser(key);
+                d.read_inbox_max_id = in == null ? 0 : in;
+                d.read_outbox_max_id = out == null ? 0 : out;
+                res.messages.add(buildMessage(m, me, d.read_inbox_max_id, d.read_outbox_max_id, null));
+                userIds.add(key);
+            }
+            d.top_message = m.getInt("id");
+            Integer u = unread.get(key);
+            d.unread_count = u == null ? 0 : u;
             res.dialogs.add(d);
-            res.messages.add(msg);
         }
-
-        Set<Long> ids = new HashSet<>(lastByPeer.keySet());
-        ids.add(me);
-        res.users.addAll(loadUsers(ids, me));
+        res.users.addAll(loadUsers(userIds, me));
         return res;
     }
 
     private static TLObject getHistory(long me, TLRPC.TL_messages_getHistory req) throws Exception {
-        long peer = peerId(req.peer, me);
+        Target t = target(req.peer, me);
         int limit = Math.max(1, Math.min(req.limit <= 0 ? 20 : req.limit, 100));
 
-        String pair = "or=(and(sender_id.eq." + me + ",receiver_id.eq." + peer + "),and(sender_id.eq." + peer + ",receiver_id.eq." + me + "))";
+        String scope;
+        if (t.chat) {
+            scope = "chat_id=eq." + t.id;
+        } else {
+            scope = "or=(and(sender_id.eq." + me + ",receiver_id.eq." + t.id + "),and(sender_id.eq." + t.id + ",receiver_id.eq." + me + "))";
+        }
         String filter = "";
         boolean ascending = false;
         if (req.min_id > 0) {
@@ -193,37 +285,49 @@ public class SupabaseTransport {
         } else if (req.offset_id > 0) {
             filter += "&id=lt." + req.offset_id;
         }
-        JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=id,sender_id,receiver_id,text,created_at&" + pair
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=" + MSG_COLS + "&" + scope
                 + filter + "&order=id." + (ascending ? "asc" : "desc") + "&limit=" + limit);
-
-        Map<Long, Integer> readInbox = new HashMap<>();
-        Map<Long, Integer> readOutbox = new HashMap<>();
-        loadReadState(me, readInbox, readOutbox);
-        Integer in = readInbox.get(peer);
-        Integer out = readOutbox.get(peer);
 
         TLRPC.TL_messages_messages res = new TLRPC.TL_messages_messages();
         res.messages = new ArrayList<>();
         res.chats = new ArrayList<>();
         res.users = new ArrayList<>();
         ArrayList<TLRPC.Message> list = new ArrayList<>();
-        for (int i = 0; i < rows.length(); i++) {
-            list.add(buildMessage(rows.getJSONObject(i), me, in == null ? 0 : in, out == null ? 0 : out));
-        }
-        if (ascending) {
-            java.util.Collections.reverse(list);   // the app always expects newest first
-        }
-        res.messages.addAll(list);
-
         Set<Long> ids = new HashSet<>();
         ids.add(me);
-        ids.add(peer);
+
+        if (t.chat) {
+            JSONObject c = chatRow(t.id);
+            String kind = c.getString("kind");
+            Map<Long, Integer> counts = memberCounts(Collections.singleton(t.id));
+            Integer in = loadChatReadState(me).get(t.id);
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject m = rows.getJSONObject(i);
+                list.add(buildMessage(m, me, in == null ? 0 : in, 0, kind));
+                ids.add(m.getLong("sender_id"));
+            }
+            res.chats.add(buildChat(c, me, counts));
+        } else {
+            Map<Long, Integer> readInbox = new HashMap<>();
+            Map<Long, Integer> readOutbox = new HashMap<>();
+            loadReadState(me, readInbox, readOutbox);
+            Integer in = readInbox.get(t.id);
+            Integer out = readOutbox.get(t.id);
+            for (int i = 0; i < rows.length(); i++) {
+                list.add(buildMessage(rows.getJSONObject(i), me, in == null ? 0 : in, out == null ? 0 : out, null));
+            }
+            ids.add(t.id);
+        }
+        if (ascending) {
+            Collections.reverse(list);   // the app always expects newest first
+        }
+        res.messages.addAll(list);
         res.users.addAll(loadUsers(ids, me));
         return res;
     }
 
     private static TLObject sendMessage(long me, TLRPC.TL_messages_sendMessage req) throws Exception {
-        long peer = peerId(req.peer, me);
+        Target t = target(req.peer, me);
         String text = req.message == null ? "" : req.message;
         if (text.trim().isEmpty()) {
             throw new RpcError(400, "MESSAGE_EMPTY");
@@ -233,11 +337,11 @@ public class SupabaseTransport {
         }
         JSONObject body = new JSONObject();
         body.put("sender_id", me);
-        body.put("receiver_id", peer);
+        body.put(t.chat ? "chat_id" : "receiver_id", t.id);
         body.put("text", text);
         SupabaseClient.Response r = SupabaseClient.rest("POST", "/rest/v1/messages", body.toString(), "return=representation");
         if (r.code < 200 || r.code >= 300) {
-            throw new RpcError(400, "PEER_ID_INVALID");
+            throw new RpcError(400, t.chat ? "CHAT_WRITE_FORBIDDEN" : "PEER_ID_INVALID");
         }
         JSONObject row = new JSONArray(r.body).getJSONObject(0);
 
@@ -251,16 +355,19 @@ public class SupabaseTransport {
         return res;
     }
 
-    private static TLObject readHistory(int account, long me, TLRPC.TL_messages_readHistory req) throws Exception {
-        long peer = peerId(req.peer, me);
-        if (req.max_id > 0) {
-            JSONArray arr = new JSONArray();
-            JSONObject o = new JSONObject();
-            o.put("owner", me);
-            o.put("peer", peer);
-            o.put("read_inbox_max_id", req.max_id);
-            arr.put(o);
-            SupabaseClient.rest("POST", "/rest/v1/read_state?on_conflict=owner,peer", arr.toString(), "resolution=merge-duplicates,return=minimal");
+    private static TLObject readHistory(int account, long me, Target t, int maxId) throws Exception {
+        if (maxId > 0) {
+            if (t.chat) {
+                markChatRead(me, t.id, maxId);
+            } else {
+                JSONArray arr = new JSONArray();
+                JSONObject o = new JSONObject();
+                o.put("owner", me);
+                o.put("peer", t.id);
+                o.put("read_inbox_max_id", maxId);
+                arr.put(o);
+                SupabaseClient.rest("POST", "/rest/v1/read_state?on_conflict=owner,peer", arr.toString(), "resolution=merge-duplicates,return=minimal");
+            }
         }
         TLRPC.TL_messages_affectedMessages res = new TLRPC.TL_messages_affectedMessages();
         res.pts = MessagesStorage.getInstance(account).getLastPtsValue();
@@ -268,9 +375,22 @@ public class SupabaseTransport {
         return res;
     }
 
-    private static TLObject getState(long me) throws Exception {
+    private static void markChatRead(long me, long chatId, int maxId) throws Exception {
+        if (maxId <= 0) {
+            return;
+        }
+        JSONArray arr = new JSONArray();
+        JSONObject o = new JSONObject();
+        o.put("owner", me);
+        o.put("chat_id", chatId);
+        o.put("read_inbox_max_id", maxId);
+        arr.put(o);
+        SupabaseClient.rest("POST", "/rest/v1/chat_read_state?on_conflict=owner,chat_id", arr.toString(), "resolution=merge-duplicates,return=minimal");
+    }
+
+    private static TLObject getState() throws Exception {
         TLRPC.TL_updates_state state = new TLRPC.TL_updates_state();
-        state.pts = maxMessageId(me);
+        state.pts = maxMessageId();
         state.qts = 0;
         state.date = (int) (System.currentTimeMillis() / 1000);
         state.seq = SEQ;
@@ -279,8 +399,8 @@ public class SupabaseTransport {
     }
 
     private static TLObject getDifference(long me, TLRPC.TL_updates_getDifference req) throws Exception {
-        JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=id,sender_id,receiver_id,text,created_at"
-                + "&or=(sender_id.eq." + me + ",receiver_id.eq." + me + ")&id=gt." + req.pts + "&order=id.asc&limit=" + MAX_ROWS);
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=" + MSG_COLS
+                + "&id=gt." + req.pts + "&order=id.asc&limit=" + MAX_ROWS);
         int now = (int) (System.currentTimeMillis() / 1000);
         if (rows.length() == 0) {
             TLRPC.TL_updates_differenceEmpty empty = new TLRPC.TL_updates_differenceEmpty();
@@ -292,6 +412,16 @@ public class SupabaseTransport {
         Map<Long, Integer> readInbox = new HashMap<>();
         Map<Long, Integer> readOutbox = new HashMap<>();
         loadReadState(me, readInbox, readOutbox);
+        Map<Long, Integer> chatRead = loadChatReadState(me);
+        Set<Long> chatIds = new HashSet<>();
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject m = rows.getJSONObject(i);
+            if (isChatRow(m)) {
+                chatIds.add(m.getLong("chat_id"));
+            }
+        }
+        Map<Long, JSONObject> chats = loadChats(chatIds);
+        Map<Long, Integer> counts = memberCounts(chatIds);
 
         TLRPC.TL_updates_difference diff = new TLRPC.TL_updates_difference();
         diff.new_messages = new ArrayList<>();
@@ -305,12 +435,26 @@ public class SupabaseTransport {
         int maxId = req.pts;
         for (int i = 0; i < rows.length(); i++) {
             JSONObject m = rows.getJSONObject(i);
-            long peer = peerOf(m, me);
-            Integer in = readInbox.get(peer);
-            Integer out = readOutbox.get(peer);
-            diff.new_messages.add(buildMessage(m, me, in == null ? 0 : in, out == null ? 0 : out));
-            ids.add(peer);
             maxId = Math.max(maxId, m.getInt("id"));
+            if (isChatRow(m)) {
+                long cid = m.getLong("chat_id");
+                JSONObject c = chats.get(cid);
+                if (c == null) {
+                    continue;
+                }
+                Integer in = chatRead.get(cid);
+                diff.new_messages.add(buildMessage(m, me, in == null ? 0 : in, 0, c.getString("kind")));
+                ids.add(m.getLong("sender_id"));
+            } else {
+                long peer = peerOf(m, me);
+                Integer in = readInbox.get(peer);
+                Integer out = readOutbox.get(peer);
+                diff.new_messages.add(buildMessage(m, me, in == null ? 0 : in, out == null ? 0 : out, null));
+                ids.add(peer);
+            }
+        }
+        for (JSONObject c : chats.values()) {
+            diff.chats.add(buildChat(c, me, counts));
         }
         diff.users.addAll(loadUsers(ids, me));
 
@@ -322,6 +466,219 @@ public class SupabaseTransport {
         state.unread_count = 0;
         diff.state = state;
         return diff;
+    }
+
+    // ------------------------------------------------------------------ groups, supergroups, channels
+
+    private static TLRPC.TL_updates createChatCommon(long me, String kind, String title, String about, List<Long> members) throws Exception {
+        JSONArray memberIds = new JSONArray();
+        for (Long id : members) {
+            memberIds.put(id.longValue());
+        }
+        JSONObject body = new JSONObject();
+        body.put("p_kind", kind);
+        body.put("p_title", title == null ? "" : title);
+        body.put("p_about", about == null ? "" : about);
+        body.put("p_members", memberIds);
+        JSONObject created = rpc("create_chat", body);
+        long cid = created.getLong("chat_id");
+        int mid = created.getInt("message_id");
+
+        JSONObject chat = chatRow(cid);
+        JSONArray msgRows = SupabaseClient.restArray("/rest/v1/messages?select=" + MSG_COLS + "&id=eq." + mid);
+        Map<Long, Integer> counts = memberCounts(Collections.singleton(cid));
+
+        TLRPC.TL_updates updates = emptyUpdates();
+        updates.chats.add(buildChat(chat, me, counts));
+        TL_update.TL_updateNewMessage nm = new TL_update.TL_updateNewMessage();
+        nm.message = buildMessage(msgRows.getJSONObject(0), me, 0, 0, kind);
+        nm.pts = mid;
+        nm.pts_count = 1;
+        updates.updates.add(nm);
+
+        Set<Long> ids = new HashSet<>(members);
+        ids.add(me);
+        updates.users.addAll(loadUsers(ids, me));
+        return updates;
+    }
+
+    private static TLRPC.TL_updates emptyUpdates() {
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.updates = new ArrayList<>();
+        u.users = new ArrayList<>();
+        u.chats = new ArrayList<>();
+        u.date = (int) (System.currentTimeMillis() / 1000);
+        u.seq = 0;
+        return u;
+    }
+
+    private static TLObject invited(TLRPC.Updates updates) {
+        TLRPC.TL_messages_invitedUsers res = new TLRPC.TL_messages_invitedUsers();
+        res.updates = updates;
+        res.missing_invitees = new ArrayList<>();
+        return res;
+    }
+
+    private static void addMembers(long chatId, List<Long> userIds) throws Exception {
+        JSONArray arr = new JSONArray();
+        for (Long id : userIds) {
+            arr.put(id.longValue());
+        }
+        JSONObject body = new JSONObject();
+        body.put("p_chat", chatId);
+        body.put("p_members", arr);
+        rpc("add_chat_members", body);
+    }
+
+    private static TLObject getFullChat(long me, long chatId) throws Exception {
+        JSONObject c = chatRow(chatId);
+        String kind = c.getString("kind");
+        JSONArray members = SupabaseClient.restArray("/rest/v1/chat_members?select=user_id,role,inviter_id,joined_at&chat_id=eq."
+                + chatId + "&order=joined_at.asc&limit=500");
+        Map<Long, Integer> counts = new HashMap<>();
+        counts.put(chatId, members.length());
+        Integer read = loadChatReadState(me).get(chatId);
+
+        Set<Long> ids = new HashSet<>();
+        ids.add(me);
+        TLRPC.TL_chatParticipants ps = new TLRPC.TL_chatParticipants();
+        ps.chat_id = chatId;
+        ps.version = 1;
+        ps.admin_id = c.getLong("creator_id");
+        ps.participants = new ArrayList<>();
+        for (int i = 0; i < members.length(); i++) {
+            JSONObject m = members.getJSONObject(i);
+            long uid = m.getLong("user_id");
+            ids.add(uid);
+            TLRPC.ChatParticipant p;
+            if ("creator".equals(m.optString("role"))) {
+                p = new TLRPC.TL_chatParticipantCreator();
+            } else {
+                p = new TLRPC.TL_chatParticipant();
+                p.inviter_id = m.isNull("inviter_id") ? 0 : m.getLong("inviter_id");
+            }
+            p.user_id = uid;
+            p.date = (int) parseDate(m.getString("joined_at"));
+            ps.participants.add(p);
+        }
+
+        TLRPC.ChatFull full;
+        if ("group".equals(kind)) {
+            TLRPC.TL_chatFull f = new TLRPC.TL_chatFull();
+            f.participants = ps;
+            full = f;
+        } else {
+            TLRPC.TL_channelFull f = new TLRPC.TL_channelFull();
+            f.can_view_participants = true;
+            f.admins_count = 1;
+            full = f;
+        }
+        full.id = chatId;
+        full.about = c.optString("about", "");
+        full.participants_count = members.length();
+        full.chat_photo = new TLRPC.TL_photoEmpty();
+        full.notify_settings = new TLRPC.TL_peerNotifySettings();
+        full.read_inbox_max_id = read == null ? 0 : read;
+        full.read_outbox_max_id = 0;
+        full.unread_count = 0;
+
+        TLRPC.TL_messages_chatFull res = new TLRPC.TL_messages_chatFull();
+        res.full_chat = full;
+        res.chats = new ArrayList<>();
+        res.chats.add(buildChat(c, me, counts));
+        res.users = new ArrayList<>(loadUsers(ids, me));
+        return res;
+    }
+
+    private static TLObject getChannelParticipants(long me, TLRPC.TL_channels_getParticipants req) throws Exception {
+        long chatId = req.channel.channel_id;
+        JSONObject c = chatRow(chatId);
+        JSONArray members = SupabaseClient.restArray("/rest/v1/chat_members?select=user_id,role,inviter_id,joined_at&chat_id=eq."
+                + chatId + "&order=joined_at.asc&limit=500");
+        boolean adminsOnly = req.filter instanceof TLRPC.TL_channelParticipantsAdmins;
+
+        TLRPC.TL_channels_channelParticipants res = new TLRPC.TL_channels_channelParticipants();
+        res.participants = new ArrayList<>();
+        res.users = new ArrayList<>();
+        res.chats = new ArrayList<>();
+        Set<Long> ids = new HashSet<>();
+        for (int i = 0; i < members.length(); i++) {
+            JSONObject m = members.getJSONObject(i);
+            long uid = m.getLong("user_id");
+            boolean creator = "creator".equals(m.optString("role"));
+            if (adminsOnly && !creator) {
+                continue;
+            }
+            TLRPC.ChannelParticipant p;
+            if (creator) {
+                p = new TLRPC.TL_channelParticipantCreator();
+                p.admin_rights = allAdminRights();
+            } else {
+                p = new TLRPC.TL_channelParticipant();
+                p.inviter_id = m.isNull("inviter_id") ? 0 : m.getLong("inviter_id");
+            }
+            p.user_id = uid;
+            p.peer = peerUser(uid);
+            p.self = uid == me;
+            p.date = (int) parseDate(m.getString("joined_at"));
+            res.participants.add(p);
+            ids.add(uid);
+        }
+        res.count = res.participants.size();
+        Map<Long, Integer> counts = new HashMap<>();
+        counts.put(chatId, members.length());
+        res.chats.add(buildChat(c, me, counts));
+        res.users.addAll(loadUsers(ids, me));
+        return res;
+    }
+
+    private static TLObject getChats(long me, List<Long> ids) throws Exception {
+        TLRPC.TL_messages_chats res = new TLRPC.TL_messages_chats();
+        res.chats = new ArrayList<>();
+        Set<Long> set = new HashSet<>(ids);
+        Map<Long, JSONObject> rows = loadChats(set);
+        Map<Long, Integer> counts = memberCounts(set);
+        for (JSONObject c : rows.values()) {
+            res.chats.add(buildChat(c, me, counts));
+        }
+        res.count = res.chats.size();
+        return res;
+    }
+
+    /** Everyone I chat with, plus members of my groups: there is no phone book on this server. */
+    private static TLObject getContacts(long me) throws Exception {
+        LinkedHashSet<Long> ids = new LinkedHashSet<>();
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=sender_id,receiver_id&chat_id=is.null&order=id.desc&limit=" + MAX_ROWS);
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject m = rows.getJSONObject(i);
+            long other = m.getLong("sender_id") == me ? m.getLong("receiver_id") : m.getLong("sender_id");
+            if (other != me) {
+                ids.add(other);
+            }
+        }
+        JSONArray members = SupabaseClient.restArray("/rest/v1/chat_members?select=user_id&limit=2000");
+        for (int i = 0; i < members.length(); i++) {
+            long uid = members.getJSONObject(i).getLong("user_id");
+            if (uid != me) {
+                ids.add(uid);
+            }
+        }
+        TLRPC.TL_contacts_contacts res = new TLRPC.TL_contacts_contacts();
+        res.contacts = new ArrayList<>();
+        res.users = new ArrayList<>();
+        res.saved_count = 0;
+        if (ids.isEmpty()) {
+            return res;
+        }
+        for (TLRPC.User u : loadUsers(ids, me)) {
+            u.contact = true;
+            res.users.add(u);
+            TLRPC.TL_contact contact = new TLRPC.TL_contact();
+            contact.user_id = u.id;
+            contact.mutual = true;
+            res.contacts.add(contact);
+        }
+        return res;
     }
 
     private static TLObject search(long me, TLRPC.TL_contacts_search req) throws Exception {
@@ -350,7 +707,6 @@ public class SupabaseTransport {
         }
         return res;
     }
-
 
     // ------------------------------------------------------------------ usernames
 
@@ -397,24 +753,77 @@ public class SupabaseTransport {
 
     // ------------------------------------------------------------------ helpers
 
+    private static JSONObject rpc(String fn, JSONObject body) throws Exception {
+        SupabaseClient.Response r = SupabaseClient.rest("POST", "/rest/v1/rpc/" + fn, body.toString(), null);
+        String text = r.body == null ? "" : r.body;
+        if (r.code < 200 || r.code >= 300) {
+            if (r.code == 404 || text.contains("PGRST202")) {
+                throw new RpcError(500, "SERVER_NOT_READY_RUN_004_SQL");
+            }
+            String msg = "";
+            try {
+                msg = new JSONObject(text).optString("message", "");
+            } catch (Exception ignore) {
+            }
+            throw new RpcError(400, msg.isEmpty() ? "REQUEST_FAILED" : msg);
+        }
+        return text.trim().startsWith("{") ? new JSONObject(text) : new JSONObject();
+    }
+
+    private static boolean isChatRow(JSONObject m) {
+        return !m.isNull("chat_id");
+    }
+
     private static long peerOf(JSONObject m, long me) throws Exception {
         long sender = m.getLong("sender_id");
         return sender == me ? m.getLong("receiver_id") : sender;
     }
 
-    private static long peerId(TLRPC.InputPeer peer, long me) throws RpcError {
+    private static Target target(TLRPC.InputPeer peer, long me) throws RpcError {
         if (peer instanceof TLRPC.TL_inputPeerSelf) {
-            return me;
+            return new Target(false, me);
         }
         if (peer instanceof TLRPC.TL_inputPeerUser && peer.user_id != 0) {
-            return peer.user_id;
+            return new Target(false, peer.user_id);
+        }
+        if (peer instanceof TLRPC.TL_inputPeerChat && peer.chat_id != 0) {
+            return new Target(true, peer.chat_id);
+        }
+        if (peer instanceof TLRPC.TL_inputPeerChannel && peer.channel_id != 0) {
+            return new Target(true, peer.channel_id);
         }
         throw new RpcError(400, "PEER_ID_INVALID");
+    }
+
+    private static ArrayList<Long> inputUserIds(List<TLRPC.InputUser> users, long me) {
+        ArrayList<Long> ids = new ArrayList<>();
+        if (users == null) {
+            return ids;
+        }
+        for (TLRPC.InputUser u : users) {
+            if (u instanceof TLRPC.TL_inputUser) {
+                ids.add(u.user_id);
+            } else if (u instanceof TLRPC.TL_inputUserSelf) {
+                ids.add(me);
+            }
+        }
+        return ids;
     }
 
     private static TLRPC.TL_peerUser peerUser(long id) {
         TLRPC.TL_peerUser p = new TLRPC.TL_peerUser();
         p.user_id = id;
+        return p;
+    }
+
+    private static TLRPC.Peer chatPeer(String kind, long id) {
+        if ("group".equals(kind)) {
+            TLRPC.TL_peerChat p = new TLRPC.TL_peerChat();
+            p.chat_id = id;
+            return p;
+        }
+        TLRPC.TL_peerChannel p = new TLRPC.TL_peerChannel();
+        p.channel_id = id;
         return p;
     }
 
@@ -426,23 +835,106 @@ public class SupabaseTransport {
         }
     }
 
-    private static TLRPC.Message buildMessage(JSONObject m, long me, int readInboxMax, int readOutboxMax) throws Exception {
-        long sender = m.getLong("sender_id");
-        long receiver = m.getLong("receiver_id");
-        int id = m.getInt("id");
+    private static TLRPC.TL_chatAdminRights allAdminRights() {
+        TLRPC.TL_chatAdminRights r = new TLRPC.TL_chatAdminRights();
+        r.change_info = true;
+        r.post_messages = true;
+        r.edit_messages = true;
+        r.delete_messages = true;
+        r.ban_users = true;
+        r.invite_users = true;
+        r.pin_messages = true;
+        r.add_admins = true;
+        return r;
+    }
 
-        TLRPC.TL_message msg = new TLRPC.TL_message();
+    /** kind is null for 1:1 messages, otherwise group / supergroup / channel. */
+    private static TLRPC.Message buildMessage(JSONObject m, long me, int readInboxMax, int readOutboxMax, String kind) throws Exception {
+        boolean chat = isChatRow(m);
+        long sender = m.getLong("sender_id");
+        int id = m.getInt("id");
+        String text = m.getString("text");
+        String action = m.isNull("action") ? "" : m.optString("action", "");
+
+        TLRPC.Message msg;
+        if (!action.isEmpty()) {
+            TLRPC.TL_messageService s = new TLRPC.TL_messageService();
+            if ("group".equals(kind)) {
+                TLRPC.TL_messageActionChatCreate a = new TLRPC.TL_messageActionChatCreate();
+                a.title = text;
+                a.users = new ArrayList<>();
+                a.users.add(sender);
+                s.action = a;
+            } else {
+                TLRPC.TL_messageActionChannelCreate a = new TLRPC.TL_messageActionChannelCreate();
+                a.title = text;
+                s.action = a;
+            }
+            msg = s;
+        } else {
+            TLRPC.TL_message tm = new TLRPC.TL_message();
+            tm.message = text;
+            tm.media = new TLRPC.TL_messageMediaEmpty();
+            msg = tm;
+        }
         msg.id = id;
-        msg.from_id = peerUser(sender);
-        msg.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
-        msg.peer_id = peerUser(receiver);   // Telegram convention: peer_id is the recipient, from_id the sender
         msg.date = (int) parseDate(m.getString("created_at"));
-        msg.message = m.getString("text");
         msg.out = sender == me;
-        msg.unread = msg.out ? id > readOutboxMax : id > readInboxMax;
-        msg.media = new TLRPC.TL_messageMediaEmpty();
-        msg.dialog_id = sender == me ? receiver : sender;
+
+        if (chat) {
+            long cid = m.getLong("chat_id");
+            msg.peer_id = chatPeer(kind, cid);
+            msg.dialog_id = -cid;
+            if ("channel".equals(kind)) {
+                msg.post = true;   // channel posts carry no individual sender
+            } else {
+                msg.from_id = peerUser(sender);
+                msg.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
+            }
+            msg.unread = !msg.out && id > readInboxMax;
+        } else {
+            long receiver = m.getLong("receiver_id");
+            msg.from_id = peerUser(sender);
+            msg.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
+            msg.peer_id = peerUser(receiver);   // Telegram convention: peer_id is the recipient, from_id the sender
+            msg.dialog_id = sender == me ? receiver : sender;
+            msg.unread = msg.out ? id > readOutboxMax : id > readInboxMax;
+        }
         return msg;
+    }
+
+    private static TLRPC.Chat buildChat(JSONObject c, long me, Map<Long, Integer> counts) throws Exception {
+        String kind = c.getString("kind");
+        long id = c.getLong("id");
+        TLRPC.Chat chat;
+        if ("group".equals(kind)) {
+            chat = new TLRPC.TL_chat();
+        } else {
+            TLRPC.TL_channel ch = new TLRPC.TL_channel();
+            ch.access_hash = 1;
+            ch.megagroup = "supergroup".equals(kind);
+            ch.broadcast = "channel".equals(kind);
+            chat = ch;
+        }
+        chat.id = id;
+        chat.title = c.getString("title");
+        chat.date = (int) parseDate(c.getString("created_at"));
+        Integer n = counts.get(id);
+        chat.participants_count = n == null ? 1 : n;
+        chat.version = 1;
+        chat.photo = new TLRPC.TL_chatPhotoEmpty();
+        boolean creator = c.getLong("creator_id") == me;
+        chat.creator = creator;
+        if (!"group".equals(kind)) {
+            String username = c.isNull("username") ? "" : c.optString("username", "");
+            if (!username.isEmpty()) {
+                chat.username = username;
+            }
+            if (creator) {
+                chat.admin_rights = allAdminRights();
+            }
+        }
+        return chat;
     }
 
     private static TLRPC.User buildUser(JSONObject p, long me) throws Exception {
@@ -475,16 +967,55 @@ public class SupabaseTransport {
         if (ids.isEmpty()) {
             return out;
         }
-        StringBuilder in = new StringBuilder();
-        for (Long id : ids) {
-            if (in.length() > 0) {
-                in.append(',');
-            }
-            in.append(id);
-        }
-        JSONArray rows = SupabaseClient.restArray("/rest/v1/profiles?select=id,phone,first_name,last_name,username&id=in.(" + in + ")");
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/profiles?select=id,phone,first_name,last_name,username&id=in.(" + join(ids) + ")");
         for (int i = 0; i < rows.length(); i++) {
             out.add(buildUser(rows.getJSONObject(i), me));
+        }
+        return out;
+    }
+
+    private static String join(Iterable<Long> ids) {
+        StringBuilder sb = new StringBuilder();
+        for (Long id : ids) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(id);
+        }
+        return sb.toString();
+    }
+
+    private static JSONObject chatRow(long chatId) throws Exception {
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/chats?select=" + CHAT_COLS + "&id=eq." + chatId + "&limit=1");
+        if (rows.length() == 0) {
+            throw new RpcError(400, "CHAT_ID_INVALID");
+        }
+        return rows.getJSONObject(0);
+    }
+
+    private static Map<Long, JSONObject> loadChats(Set<Long> ids) throws Exception {
+        Map<Long, JSONObject> out = new LinkedHashMap<>();
+        if (ids.isEmpty()) {
+            return out;
+        }
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/chats?select=" + CHAT_COLS + "&id=in.(" + join(ids) + ")");
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject c = rows.getJSONObject(i);
+            out.put(c.getLong("id"), c);
+        }
+        return out;
+    }
+
+    private static Map<Long, Integer> memberCounts(Set<Long> ids) throws Exception {
+        Map<Long, Integer> out = new HashMap<>();
+        if (ids.isEmpty()) {
+            return out;
+        }
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/chat_members?select=chat_id&chat_id=in.(" + join(ids) + ")&limit=5000");
+        for (int i = 0; i < rows.length(); i++) {
+            long cid = rows.getJSONObject(i).getLong("chat_id");
+            Integer n = out.get(cid);
+            out.put(cid, n == null ? 1 : n + 1);
         }
         return out;
     }
@@ -505,8 +1036,19 @@ public class SupabaseTransport {
         }
     }
 
-    private static int maxMessageId(long me) throws Exception {
-        JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=id&or=(sender_id.eq." + me + ",receiver_id.eq." + me + ")&order=id.desc&limit=1");
+    private static Map<Long, Integer> loadChatReadState(long me) throws Exception {
+        Map<Long, Integer> out = new HashMap<>();
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/chat_read_state?select=chat_id,read_inbox_max_id&owner=eq." + me);
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject r = rows.getJSONObject(i);
+            out.put(r.getLong("chat_id"), r.getInt("read_inbox_max_id"));
+        }
+        return out;
+    }
+
+    /** Highest message id I can see (row level security limits this to my chats and 1:1 messages). */
+    private static int maxMessageId() throws Exception {
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=id&order=id.desc&limit=1");
         return rows.length() == 0 ? 0 : rows.getJSONObject(0).getInt("id");
     }
 
@@ -542,7 +1084,7 @@ public class SupabaseTransport {
         pollInFlight = true;
         Utilities.globalQueue.postRunnable(() -> {
             try {
-                int remote = maxMessageId(SupabaseClient.myId());
+                int remote = maxMessageId();
                 int local = MessagesStorage.getInstance(account).getLastPtsValue();
                 if (remote > local) {
                     Utilities.stageQueue.postRunnable(() ->
