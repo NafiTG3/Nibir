@@ -13,7 +13,10 @@ def addMirror = { repos ->
 }
 
 beforeSettings { settings ->
+    // A non-empty pluginManagement list disables Gradle's implicit plugin portal,
+    // so add it back explicitly after the mirror.
     addMirror(settings.pluginManagement.repositories)
+    settings.pluginManagement.repositories.gradlePluginPortal()
     addMirror(settings.buildscript.repositories)
     addMirror(settings.dependencyResolutionManagement.repositories)
 }
