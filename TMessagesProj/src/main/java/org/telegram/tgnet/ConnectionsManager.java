@@ -45,6 +45,7 @@ import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.PushListenerController;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.SupabaseClient;
+import org.telegram.messenger.SupabaseTransport;
 import org.telegram.messenger.StatsController;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
@@ -425,6 +426,9 @@ public class ConnectionsManager extends BaseController {
         if (BuildVars.LOGS_ENABLED) {
             FileLog.d("send request " + object + " with token = " + requestToken);
         }
+        if (SupabaseTransport.handle(currentAccount, object, onComplete, onCompleteTimestamp)) {
+            return;
+        }
         try {
             NativeByteBuffer buffer = new NativeByteBuffer(object.getObjectSize());
             object.serializeToStream(buffer);
@@ -648,6 +652,9 @@ public class ConnectionsManager extends BaseController {
     }
 
     public int getConnectionState() {
+        if (!SupabaseClient.TELEGRAM_NETWORK_ENABLED) {
+            return ConnectionStateConnected;
+        }
         if (connectionState == ConnectionStateConnected && isUpdating) {
             return ConnectionStateUpdating;
         }

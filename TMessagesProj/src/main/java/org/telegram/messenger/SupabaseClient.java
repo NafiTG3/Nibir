@@ -36,6 +36,7 @@ public class SupabaseClient {
         public String lastName;
         public String accessToken;
         public String refreshToken;
+        public long expiresAt;
     }
 
     public interface Callback {
@@ -43,7 +44,7 @@ public class SupabaseClient {
         void onDone(Session session, String error);
     }
 
-    private static class Response {
+    static class Response {
         int code;
         String body;
     }
@@ -114,7 +115,7 @@ public class SupabaseClient {
         });
     }
 
-    private static class ApiException extends Exception {
+    static class ApiException extends Exception {
         ApiException(String message) {
             super(message);
         }
@@ -155,6 +156,7 @@ public class SupabaseClient {
         session.authId = user.getString("id");
         session.accessToken = access;
         session.refreshToken = json.optString("refresh_token", "");
+        session.expiresAt = json.optLong("expires_at", System.currentTimeMillis() / 1000 + 3000);
         loadProfile(session);
         saveSession(session);
         return session;
@@ -206,7 +208,11 @@ public class SupabaseClient {
         return msg.isEmpty() ? "Request failed (" + r.code + ")." : msg;
     }
 
-    private static Response http(String method, String path, String body, String bearer) throws Exception {
+    static Response http(String method, String path, String body, String bearer) throws Exception {
+        return http(method, path, body, bearer, null);
+    }
+
+    static Response http(String method, String path, String body, String bearer, String prefer) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(baseUrl() + path).openConnection();
         try {
             c.setRequestMethod(method);
@@ -215,6 +221,9 @@ public class SupabaseClient {
             c.setRequestProperty("apikey", BuildConfig.SUPABASE_ANON_KEY.trim());
             c.setRequestProperty("Authorization", "Bearer " + (bearer != null ? bearer : BuildConfig.SUPABASE_ANON_KEY.trim()));
             c.setRequestProperty("Accept", "application/json");
+            if (prefer != null) {
+                c.setRequestProperty("Prefer", prefer);
+            }
             if (body != null) {
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
@@ -250,7 +259,63 @@ public class SupabaseClient {
                 .putString("auth_id", s.authId)
                 .putString("access_token", s.accessToken)
                 .putString("refresh_token", s.refreshToken)
+                .putLong("expires_at", s.expiresAt)
                 .apply();
+    }
+
+    // ------------------------------------------------------------------ signed-in REST access
+
+    private static SharedPreferences prefs() {
+        return ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** Supabase profile id of the signed-in user (0 if signed out). Also used as the Telegram user id. */
+    public static long myId() {
+        return prefs().getLong("user_id", 0);
+    }
+
+    /** Returns a valid access token, refreshing it when needed. Blocking: call from a background thread only. */
+    static synchronized String validToken() throws Exception {
+        SharedPreferences p = prefs();
+        String token = p.getString("access_token", "");
+        if (token.isEmpty()) {
+            throw new ApiException("Not signed in.");
+        }
+        long exp = p.getLong("expires_at", 0);
+        if (System.currentTimeMillis() / 1000 < exp - 60) {
+            return token;
+        }
+        JSONObject body = new JSONObject();
+        body.put("refresh_token", p.getString("refresh_token", ""));
+        Response r = http("POST", "/auth/v1/token?grant_type=refresh_token", body.toString(), null);
+        if (r.code < 200 || r.code >= 300) {
+            throw new ApiException("Session expired. Please sign in again.");
+        }
+        JSONObject json = new JSONObject(r.body);
+        String access = json.optString("access_token", "");
+        if (access.isEmpty()) {
+            throw new ApiException("Session expired. Please sign in again.");
+        }
+        p.edit()
+                .putString("access_token", access)
+                .putString("refresh_token", json.optString("refresh_token", p.getString("refresh_token", "")))
+                .putLong("expires_at", json.optLong("expires_at", System.currentTimeMillis() / 1000 + 3000))
+                .apply();
+        return access;
+    }
+
+    /** Authenticated PostgREST call. path starts with /rest/v1/... Blocking: background thread only. */
+    static Response rest(String method, String path, String body, String prefer) throws Exception {
+        return http(method, path, body, validToken(), prefer);
+    }
+
+    /** GET returning a JSON array, or throws ApiException on error. */
+    static JSONArray restArray(String path) throws Exception {
+        Response r = rest("GET", path, null, null);
+        if (r.code < 200 || r.code >= 300) {
+            throw new ApiException("Server error (" + r.code + "). Did you run supabase/002_messages.sql?");
+        }
+        return new JSONArray(r.body);
     }
 
     public static void clearSession() {

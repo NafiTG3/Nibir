@@ -248,6 +248,7 @@ public class SupabaseLoginActivity extends BaseFragment {
         mainTabsActivity.prepareDialogsActivity(args);
         presentFragment(mainTabsActivity, true);
         NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.mainUserInfoChanged);
+        org.telegram.messenger.SupabaseTransport.startPolling();
     }
 
     @Override
