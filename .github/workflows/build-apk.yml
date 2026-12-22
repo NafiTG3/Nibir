@@ -34,7 +34,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Build universal release APK
-        run: ./gradlew :TMessagesProj_App:assembleAfatRelease --no-daemon --stacktrace
+        run: |
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_App:assembleAfatRelease --no-daemon --stacktrace
 
       - name: Collect APK
         run: |
