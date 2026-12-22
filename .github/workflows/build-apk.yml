@@ -24,6 +24,9 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - name: Fetch missing submodules (pinned to Telegram 13.4.6)
+        run: bash ci/fetch-submodules.sh
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
