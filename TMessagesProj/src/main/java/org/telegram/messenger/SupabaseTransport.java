@@ -6,6 +6,7 @@ import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.RequestDelegateTimestamp;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_account;
 
 import java.io.IOException;
 import java.net.URLEncoder;
@@ -13,9 +14,11 @@ import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Replaces Telegram's MTProto transport. ConnectionsManager hands every request to handle();
@@ -97,6 +100,10 @@ public class SupabaseTransport {
             return getDifference(me, (TLRPC.TL_updates_getDifference) req);
         } else if (req instanceof TLRPC.TL_contacts_search) {
             return search(me, (TLRPC.TL_contacts_search) req);
+        } else if (req instanceof TL_account.checkUsername) {
+            return checkUsername(me, ((TL_account.checkUsername) req).username);
+        } else if (req instanceof TL_account.updateUsername) {
+            return updateUsername(((TL_account.updateUsername) req).username);
         }
         throw new RpcError(400, "METHOD_NOT_SUPPORTED");
     }
@@ -344,6 +351,50 @@ public class SupabaseTransport {
         return res;
     }
 
+
+    // ------------------------------------------------------------------ usernames
+
+    private static final Pattern USERNAME = Pattern.compile("^[a-z][a-z0-9_]{4,31}$");
+
+    private static String cleanUsername(String raw) throws RpcError {
+        String u = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+        if (u.startsWith("@")) {
+            u = u.substring(1);
+        }
+        if (!USERNAME.matcher(u).matches()) {
+            throw new RpcError(400, "USERNAME_INVALID");
+        }
+        return u;
+    }
+
+    /** true = free (or already mine), false = taken. */
+    private static TLObject checkUsername(long me, String raw) throws Exception {
+        String name = cleanUsername(raw);
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/profiles?select=id&username=eq." + URLEncoder.encode(name, "UTF-8") + "&limit=1");
+        if (rows.length() == 0 || rows.getJSONObject(0).getLong("id") == me) {
+            return new TLRPC.TL_boolTrue();
+        }
+        return new TLRPC.TL_boolFalse();
+    }
+
+    private static TLObject updateUsername(String raw) throws Exception {
+        String name = raw == null ? "" : raw.trim();
+        JSONObject body = new JSONObject();
+        body.put("new_username", name.isEmpty() ? JSONObject.NULL : cleanUsername(name));
+        SupabaseClient.Response r = SupabaseClient.rest("POST", "/rest/v1/rpc/set_username", body.toString(), null);
+        if (r.code < 200 || r.code >= 300) {
+            String text = r.body == null ? "" : r.body;
+            if (r.code == 409 || text.contains("USERNAME_OCCUPIED")) {
+                throw new RpcError(400, "USERNAME_OCCUPIED");
+            }
+            if (text.contains("PGRST202") || r.code == 404) {
+                throw new RpcError(500, "SERVER_NOT_READY_RUN_003_SQL");
+            }
+            throw new RpcError(400, "USERNAME_INVALID");
+        }
+        return buildUser(new JSONObject(r.body), SupabaseClient.myId());
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private static long peerOf(JSONObject m, long me) throws Exception {
@@ -406,6 +457,13 @@ public class SupabaseTransport {
         if (!username.isEmpty()) {
             u.username = username;
             u.flags |= 8;
+            TLRPC.TL_username entry = new TLRPC.TL_username();
+            entry.username = username;
+            entry.active = true;
+            entry.editable = true;
+            entry.flags = 3;
+            u.usernames = new ArrayList<>();
+            u.usernames.add(entry);
         }
         u.flags |= 1 | 2 | 4 | 16 | 64;
         u.status = new TLRPC.TL_userStatusRecently();

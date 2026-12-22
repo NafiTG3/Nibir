@@ -583,10 +583,11 @@ public class MessagesController extends BaseController implements NotificationCe
         return org.telegram.messenger.BuildVars.STARS_GIFTS_ENABLED && !config.starsLocked.get();
     }
     public boolean premiumFeaturesBlocked() {
-        return config.premiumLocked.get() && !getUserConfig().isPremium();
+        return false;
     }
     public boolean premiumPurchaseBlocked() {
-        return config.premiumLocked.get();
+        // Nothing can be bought: gifts and purchase promos stay hidden.
+        return true;
     }
 
 

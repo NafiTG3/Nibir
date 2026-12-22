@@ -573,11 +573,8 @@ public class UserConfig extends BaseController {
     }
 
     public boolean isPremium() {
-        TLRPC.User user = currentUser;
-        if (user == null) {
-            return false;
-        }
-        return user.premium;
+        // Every account has all former premium features.
+        return true;
     }
 
     public Long getEmojiStatus() {
