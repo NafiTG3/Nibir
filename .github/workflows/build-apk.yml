@@ -46,7 +46,17 @@ jobs:
         run: |
           chmod +x gradlew
           set -o pipefail
-          ./gradlew :TMessagesProj_App:assembleAfatRelease --no-daemon --stacktrace 2>&1 | tee build.log
+          for attempt in 1 2 3; do
+            echo "=== Gradle attempt $attempt ===" | tee -a build.log
+            if ./gradlew -I ci/mirror.init.gradle \
+                -Dorg.gradle.internal.repository.max.retries=8 \
+                -Dorg.gradle.internal.repository.initial.backoff=2000 \
+                :TMessagesProj_App:assembleAfatRelease --no-daemon --stacktrace 2>&1 | tee -a build.log; then
+              break
+            fi
+            [ "$attempt" = 3 ] && exit 1
+            sleep 90
+          done
 
       - name: Save error summary to ci-logs branch
         if: failure()

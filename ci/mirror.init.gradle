@@ -1,0 +1,23 @@
+// CI only: try Google's Maven Central mirror first so the build does not die when
+// repo.maven.apache.org answers 429 (rate limit) to GitHub runners. If an artifact
+// is missing on the mirror, Gradle falls through to the normal repositories.
+def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+
+def addMirror = { repos ->
+    def r = repos.maven {
+        name = 'ciMavenCentralMirror'
+        url = mirrorUrl
+    }
+    repos.remove(r)
+    repos.add(0, r)
+}
+
+beforeSettings { settings ->
+    addMirror(settings.pluginManagement.repositories)
+    addMirror(settings.buildscript.repositories)
+    addMirror(settings.dependencyResolutionManagement.repositories)
+}
+
+allprojects {
+    addMirror(buildscript.repositories)
+}
