@@ -416,6 +416,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
         instance = this;
         ApplicationLoader.postInitApplication();
+        org.telegram.messenger.AppLog.isDetailed();
         org.telegram.messenger.SupabaseTransport.startPolling();
         AndroidUtilities.checkDisplaySize(this, getResources().getConfiguration());
         currentAccount = UserConfig.selectedAccount;

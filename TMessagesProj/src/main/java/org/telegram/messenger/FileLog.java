@@ -397,6 +397,7 @@ public class FileLog {
     }
 
     public static void e(final String message, final Throwable exception) {
+        AppLog.e("FileLog", message, exception);
         if (!BuildVars.LOGS_ENABLED) {
             return;
         }
@@ -420,6 +421,7 @@ public class FileLog {
     }
 
     public static void e(final String message) {
+        AppLog.e("FileLog", message, null);
         if (!BuildVars.LOGS_ENABLED) {
             return;
         }
@@ -442,6 +444,7 @@ public class FileLog {
     }
 
     public static void e(final Throwable e, boolean logToAppCenter) {
+        AppLog.e("FileLog", null, e);
         if (!BuildVars.LOGS_ENABLED) {
             return;
         }

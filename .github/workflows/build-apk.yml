@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: build-apk-${{ github.ref }}
@@ -123,3 +124,23 @@ jobs:
           else
             gh release create "$TAG" "out/app-v${VERSION_NAME}.apk" --target "$GITHUB_SHA" --title "$TAG" --notes "$NOTES" --generate-notes
           fi
+
+      - name: Delete older releases and old workflow runs (main only, after the new APK is uploaded)
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          CURRENT_TAG="v${VERSION_NAME}"
+          echo "Keeping release $CURRENT_TAG"
+          gh release list --limit 200 --json tagName --jq '.[].tagName' | while read -r tag; do
+            [ "$tag" = "$CURRENT_TAG" ] && continue
+            echo "Deleting release $tag"
+            gh release delete "$tag" --yes --cleanup-tag || true
+          done
+          # A run cannot delete itself while it is still running; the next build removes this one.
+          gh run list --limit 1000 --json databaseId --jq '.[].databaseId' | while read -r id; do
+            [ "$id" = "${{ github.run_id }}" ] && continue
+            echo "Deleting workflow run $id"
+            gh run delete "$id" || true
+          done

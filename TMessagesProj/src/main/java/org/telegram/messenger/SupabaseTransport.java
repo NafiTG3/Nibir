@@ -68,16 +68,27 @@ public class SupabaseTransport {
         Utilities.globalQueue.postRunnable(() -> {
             TLObject response = null;
             TLRPC.TL_error error = null;
+            final String name = req.getClass().getName().replace("org.telegram.tgnet.", "");
+            final long startedAt = System.currentTimeMillis();
             SupabaseClient.useAccount(account);
             try {
                 response = dispatch(account, req);
+                AppLog.d("transport", name + " ok (" + (System.currentTimeMillis() - startedAt) + " ms)");
             } catch (RpcError e) {
                 error = error(e.code, e.getMessage());
+                if ("METHOD_NOT_SUPPORTED".equals(e.getMessage())) {
+                    AppLog.once("unsupported", name, "Not supported by the server yet: " + name);
+                } else {
+                    AppLog.w("transport", name + " -> " + e.code + " " + e.getMessage());
+                }
             } catch (SupabaseClient.ApiException e) {
                 error = error(401, "SUPABASE_" + e.getMessage());
+                AppLog.w("transport", name + " -> 401 " + e.getMessage());
             } catch (IOException e) {
                 error = error(500, "NETWORK_ERROR");
+                AppLog.e("transport", name + " -> network error: " + e, null);
             } catch (Exception e) {
+                AppLog.e("transport", name + " -> INTERNAL_ERROR", e);
                 FileLog.e(e);
                 error = error(500, "INTERNAL_ERROR");
             } finally {
@@ -139,6 +150,11 @@ public class SupabaseTransport {
             return getPrivacy(me, ((TL_account.getPrivacy) req).key);
         } else if (req instanceof TL_account.setPrivacy) {
             return setPrivacy(me, (TL_account.setPrivacy) req);
+        } else if (req instanceof TLRPC.TL_channels_getAdminedPublicChannels) {
+            TLRPC.TL_messages_chats none = new TLRPC.TL_messages_chats();
+            none.chats = new ArrayList<>();
+            none.count = 0;
+            return none;
         } else if (req instanceof TLRPC.TL_channels_checkUsername) {
             TLRPC.TL_channels_checkUsername r = (TLRPC.TL_channels_checkUsername) req;
             return usernameAvailable(r.username, r.channel.channel_id);
@@ -1275,6 +1291,7 @@ public class SupabaseTransport {
         } else {
             TLRPC.TL_channel ch = new TLRPC.TL_channel();
             ch.access_hash = 1;
+            ch.flags |= 8192 | 131072;   // access_hash and participants_count are only saved when their flag bit is set
             ch.megagroup = "supergroup".equals(kind);
             ch.broadcast = "channel".equals(kind);
             chat = ch;
@@ -1292,9 +1309,19 @@ public class SupabaseTransport {
             String username = c.isNull("username") ? "" : c.optString("username", "");
             if (!username.isEmpty()) {
                 chat.username = username;
+                chat.flags |= 64;
+                TLRPC.TL_username entry = new TLRPC.TL_username();
+                entry.username = username;
+                entry.active = true;
+                entry.editable = true;
+                entry.flags = 3;
+                chat.usernames = new ArrayList<>();
+                chat.usernames.add(entry);
+                chat.flags2 |= 1;
             }
             if (creator) {
                 chat.admin_rights = allAdminRights();
+                chat.flags |= 16384;
             }
         }
         return chat;

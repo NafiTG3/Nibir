@@ -231,6 +231,7 @@ public class SupabaseClient {
     }
 
     static Response http(String method, String path, String body, String bearer, String prefer) throws Exception {
+        final long startedAt = System.currentTimeMillis();
         HttpURLConnection c = (HttpURLConnection) new URL(baseUrl() + path).openConnection();
         try {
             c.setRequestMethod(method);
@@ -253,6 +254,13 @@ public class SupabaseClient {
             r.code = c.getResponseCode();
             InputStream is = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
             r.body = is == null ? "" : readAll(is);
+            String shortPath = AppLog.mask(path.contains("?") ? path.substring(0, path.indexOf('?')) : path);
+            if (r.code >= 400) {
+                String snippet = r.body.length() > 240 ? r.body.substring(0, 240) : r.body;
+                AppLog.w("http", method + " " + shortPath + " -> " + r.code + " " + AppLog.mask(snippet));
+            } else {
+                AppLog.d("http", method + " " + shortPath + " -> " + r.code + " (" + (System.currentTimeMillis() - startedAt) + " ms)");
+            }
             return r;
         } finally {
             c.disconnect();
@@ -335,6 +343,11 @@ public class SupabaseClient {
             throw new ApiException("Server error (" + r.code + "). Did you run supabase/002_messages.sql?");
         }
         return new JSONArray(r.body);
+    }
+
+    /** True when this account slot has a saved server login. */
+    public static boolean hasSession(int account) {
+        return !ApplicationLoader.applicationContext.getSharedPreferences(prefsName(account), Context.MODE_PRIVATE).getString("access_token", "").isEmpty();
     }
 
     /** Forget the saved login of one account slot (called when the user logs out of it). */
