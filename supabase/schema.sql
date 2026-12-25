@@ -78,6 +78,15 @@ create table if not exists public.chat_read_state (
   primary key (owner, chat_id)
 );
 
+-- Privacy rules per user and setting (last seen, phone number, ...). Stored as a JSON list of rules.
+create table if not exists public.privacy_settings (
+  owner       bigint not null references public.profiles(id) on delete cascade,
+  key         text   not null,
+  rules       jsonb  not null default '[]',
+  updated_at  timestamptz not null default now(),
+  primary key (owner, key)
+);
+
 create table if not exists public.chat_invites (
   code        text   primary key,
   chat_id     bigint not null references public.chats(id) on delete cascade,
@@ -108,6 +117,35 @@ alter table public.messages add constraint messages_target_check
 create index if not exists messages_sender_idx   on public.messages (sender_id, id);
 create index if not exists messages_receiver_idx on public.messages (receiver_id, id);
 create index if not exists messages_chat_idx     on public.messages (chat_id, id);
+
+-- Every insert and every edit gets a new, increasing version. The app syncs by version,
+-- so edits reach other people's phones too. created_version never changes.
+create sequence if not exists public.message_version_seq;
+alter table public.messages add column if not exists edited_at       timestamptz;
+alter table public.messages add column if not exists version         int;
+alter table public.messages add column if not exists created_version int;
+update public.messages set version = id where version is null;
+update public.messages set created_version = version where created_version is null;
+do $$
+begin
+  perform setval('public.message_version_seq',
+    greatest((select coalesce(max(version), 0) from public.messages),
+             (select last_value from public.message_version_seq), 1));
+end $$;
+create index if not exists messages_version_idx on public.messages (version);
+
+create or replace function public.messages_set_version()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  new.version := nextval('public.message_version_seq');
+  if tg_op = 'INSERT' then
+    new.created_version := new.version;
+  end if;
+  return new;
+end $$;
+drop trigger if exists messages_version on public.messages;
+create trigger messages_version before insert or update on public.messages
+  for each row execute function public.messages_set_version();
 
 -- How far each user has read each 1:1 conversation (unread counts and read ticks).
 create table if not exists public.read_state (
@@ -146,6 +184,7 @@ alter table public.chat_read_state enable row level security;
 alter table public.messages        enable row level security;
 alter table public.read_state      enable row level security;
 alter table public.chat_invites    enable row level security;
+alter table public.privacy_settings enable row level security;
 
 -- profiles: any signed-in user can read (needed for search); nobody edits the phone
 drop policy if exists profiles_select on public.profiles;
@@ -163,6 +202,16 @@ create policy chats_select on public.chats for select to authenticated
 drop policy if exists chat_members_select on public.chat_members;
 create policy chat_members_select on public.chat_members for select to authenticated
   using (chat_id in (select public.my_chat_ids()));
+
+drop policy if exists privacy_select on public.privacy_settings;
+create policy privacy_select on public.privacy_settings for select to authenticated
+  using (owner = public.my_profile_id());
+drop policy if exists privacy_insert on public.privacy_settings;
+create policy privacy_insert on public.privacy_settings for insert to authenticated
+  with check (owner = public.my_profile_id());
+drop policy if exists privacy_update on public.privacy_settings;
+create policy privacy_update on public.privacy_settings for update to authenticated
+  using (owner = public.my_profile_id()) with check (owner = public.my_profile_id());
 
 drop policy if exists chat_invites_select on public.chat_invites;
 create policy chat_invites_select on public.chat_invites for select to authenticated
@@ -213,11 +262,11 @@ create policy chat_read_update on public.chat_read_state for update to authentic
 -- ---------------------------------------------------------------- table privileges
 grant usage on schema public to authenticated;
 revoke all on public.profiles, public.chats, public.chat_members, public.chat_read_state,
-              public.messages, public.read_state, public.chat_invites from anon, authenticated;
+              public.messages, public.read_state, public.chat_invites, public.privacy_settings from anon, authenticated;
 grant select on public.profiles, public.chats, public.chat_members, public.chat_invites to authenticated;
 grant update (first_name, last_name, username) on public.profiles to authenticated;
 grant select, insert on public.messages to authenticated;
-grant select, insert, update on public.read_state, public.chat_read_state to authenticated;
+grant select, insert, update on public.read_state, public.chat_read_state, public.privacy_settings to authenticated;
 
 -- ---------------------------------------------------------------- functions the app calls
 -- Set or clear the username (empty text clears it).
@@ -399,3 +448,23 @@ begin
 end $$;
 revoke all on function public.join_chat_by_invite(text) from public;
 grant execute on function public.join_chat_by_invite(text) to authenticated;
+
+-- Edit the text of one of my own messages.
+create or replace function public.edit_message(p_id int, p_text text)
+returns public.messages language plpgsql security definer set search_path = public as $$
+declare
+  me bigint := public.my_profile_id();
+  t  text   := trim(coalesce(p_text, ''));
+  m  public.messages;
+begin
+  if me is null then raise exception 'NOT_SIGNED_IN' using errcode = '28000'; end if;
+  if t = '' then raise exception 'MESSAGE_EMPTY' using errcode = '22023'; end if;
+  if char_length(t) > 4096 then raise exception 'MESSAGE_TOO_LONG' using errcode = '22023'; end if;
+  select * into m from public.messages where id = p_id and sender_id = me and action is null;
+  if not found then raise exception 'MESSAGE_ID_INVALID' using errcode = '22023'; end if;
+  if m.text = t then raise exception 'MESSAGE_NOT_MODIFIED' using errcode = '22023'; end if;
+  update public.messages set text = t, edited_at = now() where id = p_id returning * into m;
+  return m;
+end $$;
+revoke all on function public.edit_message(int, text) from public;
+grant execute on function public.edit_message(int, text) to authenticated;

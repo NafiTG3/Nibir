@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+
 /**
  * Replaces Telegram's MTProto transport. ConnectionsManager hands every request to handle();
  * the supported ones are answered from Supabase with the same TL objects the UI already expects,
@@ -34,7 +35,7 @@ public class SupabaseTransport {
 
     private static final int MAX_ROWS = 1000;
     private static final int SEQ = 1;
-    private static final String MSG_COLS = "id,sender_id,receiver_id,chat_id,action,text,created_at";
+    private static final String MSG_COLS = "id,sender_id,receiver_id,chat_id,action,text,created_at,edited_at,version,created_version";
     private static final String CHAT_COLS = "id,kind,title,about,username,creator_id,created_at";
 
     private static class RpcError extends Exception {
@@ -132,6 +133,12 @@ public class SupabaseTransport {
             return checkUsername(me, ((TL_account.checkUsername) req).username);
         } else if (req instanceof TL_account.updateUsername) {
             return updateUsername(((TL_account.updateUsername) req).username);
+        } else if (req instanceof TLRPC.TL_messages_editMessage) {
+            return editMessage(me, (TLRPC.TL_messages_editMessage) req);
+        } else if (req instanceof TL_account.getPrivacy) {
+            return getPrivacy(me, ((TL_account.getPrivacy) req).key);
+        } else if (req instanceof TL_account.setPrivacy) {
+            return setPrivacy(me, (TL_account.setPrivacy) req);
         } else if (req instanceof TLRPC.TL_channels_checkUsername) {
             TLRPC.TL_channels_checkUsername r = (TLRPC.TL_channels_checkUsername) req;
             return usernameAvailable(r.username, r.channel.channel_id);
@@ -366,7 +373,7 @@ public class SupabaseTransport {
         TLRPC.TL_updateShortSentMessage res = new TLRPC.TL_updateShortSentMessage();
         res.out = true;
         res.id = row.getInt("id");
-        res.pts = res.id;
+        res.pts = row.getInt("version");
         res.pts_count = 1;
         res.date = (int) parseDate(row.getString("created_at"));
         res.entities = new ArrayList<>();
@@ -418,7 +425,7 @@ public class SupabaseTransport {
 
     private static TLObject getDifference(long me, TLRPC.TL_updates_getDifference req) throws Exception {
         JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=" + MSG_COLS
-                + "&id=gt." + req.pts + "&order=id.asc&limit=" + MAX_ROWS);
+                + "&version=gt." + req.pts + "&order=version.asc&limit=" + MAX_ROWS);
         int now = (int) (System.currentTimeMillis() / 1000);
         if (rows.length() == 0) {
             TLRPC.TL_updates_differenceEmpty empty = new TLRPC.TL_updates_differenceEmpty();
@@ -453,7 +460,8 @@ public class SupabaseTransport {
         int maxId = req.pts;
         for (int i = 0; i < rows.length(); i++) {
             JSONObject m = rows.getJSONObject(i);
-            maxId = Math.max(maxId, m.getInt("id"));
+            maxId = Math.max(maxId, m.getInt("version"));
+            TLRPC.Message built;
             if (isChatRow(m)) {
                 long cid = m.getLong("chat_id");
                 JSONObject c = chats.get(cid);
@@ -461,14 +469,23 @@ public class SupabaseTransport {
                     continue;
                 }
                 Integer in = chatRead.get(cid);
-                diff.new_messages.add(buildMessage(m, me, in == null ? 0 : in, 0, c.getString("kind")));
+                built = buildMessage(m, me, in == null ? 0 : in, 0, c.getString("kind"));
                 collectUsers(m, ids);
             } else {
                 long peer = peerOf(m, me);
                 Integer in = readInbox.get(peer);
                 Integer out = readOutbox.get(peer);
-                diff.new_messages.add(buildMessage(m, me, in == null ? 0 : in, out == null ? 0 : out, null));
+                built = buildMessage(m, me, in == null ? 0 : in, out == null ? 0 : out, null);
                 ids.add(peer);
+            }
+            if (m.getInt("created_version") > req.pts) {
+                diff.new_messages.add(built);             // the app has never seen this message
+            } else {
+                TL_update.TL_updateEditMessage edit = new TL_update.TL_updateEditMessage();   // known message, new text
+                edit.message = built;
+                edit.pts = m.getInt("version");
+                edit.pts_count = 1;
+                diff.other_updates.add(edit);
             }
         }
         for (JSONObject c : chats.values()) {
@@ -510,7 +527,7 @@ public class SupabaseTransport {
         updates.chats.add(buildChat(chat, me, counts));
         TL_update.TL_updateNewMessage nm = new TL_update.TL_updateNewMessage();
         nm.message = buildMessage(msgRows.getJSONObject(0), me, 0, 0, kind);
-        nm.pts = mid;
+        nm.pts = msgRows.getJSONObject(0).getInt("version");
         nm.pts_count = 1;
         updates.updates.add(nm);
 
@@ -772,6 +789,187 @@ public class SupabaseTransport {
         body.put("p_username", name.isEmpty() ? JSONObject.NULL : cleanUsername(name));
         rpc("set_chat_username", body);
         return new TLRPC.TL_boolTrue();
+    }
+
+
+    // ------------------------------------------------------------------ editing
+
+    private static TLObject editMessage(long me, TLRPC.TL_messages_editMessage req) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("p_id", req.id);
+        body.put("p_text", req.message == null ? "" : req.message);
+        JSONObject row = rpc("edit_message", body);
+        if (row.length() == 0) {
+            throw new RpcError(400, "MESSAGE_ID_INVALID");
+        }
+
+        TLRPC.TL_updates updates = emptyUpdates();
+        Set<Long> ids = new HashSet<>();
+        ids.add(me);
+        TLRPC.Message msg;
+        if (isChatRow(row)) {
+            long cid = row.getLong("chat_id");
+            JSONObject c = chatRow(cid);
+            Integer in = loadChatReadState(me).get(cid);
+            msg = buildMessage(row, me, in == null ? 0 : in, 0, c.getString("kind"));
+            updates.chats.add(buildChat(c, me, memberCounts(Collections.singleton(cid))));
+            collectUsers(row, ids);
+        } else {
+            Map<Long, Integer> readInbox = new HashMap<>();
+            Map<Long, Integer> readOutbox = new HashMap<>();
+            loadReadState(me, readInbox, readOutbox);
+            long peer = peerOf(row, me);
+            Integer in = readInbox.get(peer);
+            Integer out = readOutbox.get(peer);
+            msg = buildMessage(row, me, in == null ? 0 : in, out == null ? 0 : out, null);
+            ids.add(peer);
+        }
+        TL_update.TL_updateEditMessage edit = new TL_update.TL_updateEditMessage();
+        edit.message = msg;
+        edit.pts = row.getInt("version");
+        edit.pts_count = 1;
+        updates.updates.add(edit);
+        updates.users.addAll(loadUsers(ids, me));
+        return updates;
+    }
+
+    // ------------------------------------------------------------------ privacy rules
+
+    private static String privacyKey(TLRPC.InputPrivacyKey k) throws RpcError {
+        if (k instanceof TLRPC.TL_inputPrivacyKeyStatusTimestamp) return "last_seen";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyPhoneNumber) return "phone_number";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyChatInvite) return "invite";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyPhoneCall) return "calls";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyPhoneP2P) return "p2p";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyProfilePhoto) return "photo";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyForwards) return "forwards";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyAbout) return "about";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyBirthday) return "birthday";
+        if (k instanceof TLRPC.TL_inputPrivacyKeySavedMusic) return "music";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyVoiceMessages) return "voices";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyNoPaidMessages) return "no_paid";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyAddedByPhone) return "added_by_phone";
+        if (k instanceof TLRPC.TL_inputPrivacyKeyStarGiftsAutoSave) return "gifts";
+        throw new RpcError(400, "PRIVACY_KEY_INVALID");
+    }
+
+    private static JSONArray defaultRules(String key) throws Exception {
+        boolean contacts = "phone_number".equals(key) || "p2p".equals(key) || "birthday".equals(key);
+        return new JSONArray().put(new JSONObject().put("t", contacts ? "allow_contacts" : "allow_all"));
+    }
+
+    private static TLObject getPrivacy(long me, TLRPC.InputPrivacyKey k) throws Exception {
+        String key = privacyKey(k);
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/privacy_settings?select=rules&owner=eq." + me + "&key=eq." + key + "&limit=1");
+        JSONArray rules = rows.length() > 0 ? rows.getJSONObject(0).getJSONArray("rules") : defaultRules(key);
+        return privacyResponse(me, rules);
+    }
+
+    private static TLObject setPrivacy(long me, TL_account.setPrivacy req) throws Exception {
+        String key = privacyKey(req.key);
+        JSONArray rules = new JSONArray();
+        for (TLRPC.InputPrivacyRule r : req.rules) {
+            JSONObject o = new JSONObject();
+            if (r instanceof TLRPC.TL_inputPrivacyValueAllowAll) {
+                o.put("t", "allow_all");
+            } else if (r instanceof TLRPC.TL_inputPrivacyValueDisallowAll) {
+                o.put("t", "disallow_all");
+            } else if (r instanceof TLRPC.TL_inputPrivacyValueAllowContacts) {
+                o.put("t", "allow_contacts");
+            } else if (r instanceof TLRPC.TL_inputPrivacyValueDisallowContacts) {
+                o.put("t", "disallow_contacts");
+            } else if (r instanceof TLRPC.TL_inputPrivacyValueAllowUsers) {
+                o.put("t", "allow_users").put("ids", new JSONArray(inputUserIds(((TLRPC.TL_inputPrivacyValueAllowUsers) r).users, me)));
+            } else if (r instanceof TLRPC.TL_inputPrivacyValueDisallowUsers) {
+                o.put("t", "disallow_users").put("ids", new JSONArray(inputUserIds(((TLRPC.TL_inputPrivacyValueDisallowUsers) r).users, me)));
+            } else if (r instanceof TLRPC.TL_inputPrivacyValueAllowChatParticipants) {
+                o.put("t", "allow_chats").put("ids", new JSONArray(((TLRPC.TL_inputPrivacyValueAllowChatParticipants) r).chats));
+            } else if (r instanceof TLRPC.TL_inputPrivacyValueDisallowChatParticipants) {
+                o.put("t", "disallow_chats").put("ids", new JSONArray(((TLRPC.TL_inputPrivacyValueDisallowChatParticipants) r).chats));
+            } else {
+                continue;   // premium / bots / close friends rules do not exist here
+            }
+            rules.put(o);
+        }
+        if (rules.length() == 0) {
+            rules = defaultRules(key);
+        }
+        JSONArray rows = new JSONArray();
+        rows.put(new JSONObject().put("owner", me).put("key", key).put("rules", rules).put("updated_at", java.time.OffsetDateTime.now().toString()));
+        SupabaseClient.Response r = SupabaseClient.rest("POST", "/rest/v1/privacy_settings?on_conflict=owner,key", rows.toString(), "resolution=merge-duplicates,return=minimal");
+        if (r.code < 200 || r.code >= 300) {
+            throw new RpcError(500, "SERVER_NOT_READY_RUN_SCHEMA_SQL");
+        }
+        return privacyResponse(me, rules);
+    }
+
+    private static TL_account.privacyRules privacyResponse(long me, JSONArray rules) throws Exception {
+        TL_account.privacyRules res = new TL_account.privacyRules();
+        res.rules = new ArrayList<>();
+        res.chats = new ArrayList<>();
+        res.users = new ArrayList<>();
+        Set<Long> userIds = new HashSet<>();
+        Set<Long> chatIds = new HashSet<>();
+        for (int i = 0; i < rules.length(); i++) {
+            JSONObject o = rules.getJSONObject(i);
+            String t = o.getString("t");
+            ArrayList<Long> ids = new ArrayList<>();
+            JSONArray arr = o.optJSONArray("ids");
+            for (int j = 0; arr != null && j < arr.length(); j++) {
+                ids.add(arr.getLong(j));
+            }
+            switch (t) {
+                case "allow_all":
+                    res.rules.add(new TLRPC.TL_privacyValueAllowAll());
+                    break;
+                case "disallow_all":
+                    res.rules.add(new TLRPC.TL_privacyValueDisallowAll());
+                    break;
+                case "allow_contacts":
+                    res.rules.add(new TLRPC.TL_privacyValueAllowContacts());
+                    break;
+                case "disallow_contacts":
+                    res.rules.add(new TLRPC.TL_privacyValueDisallowContacts());
+                    break;
+                case "allow_users": {
+                    TLRPC.TL_privacyValueAllowUsers r = new TLRPC.TL_privacyValueAllowUsers();
+                    r.users = ids;
+                    userIds.addAll(ids);
+                    res.rules.add(r);
+                    break;
+                }
+                case "disallow_users": {
+                    TLRPC.TL_privacyValueDisallowUsers r = new TLRPC.TL_privacyValueDisallowUsers();
+                    r.users = ids;
+                    userIds.addAll(ids);
+                    res.rules.add(r);
+                    break;
+                }
+                case "allow_chats": {
+                    TLRPC.TL_privacyValueAllowChatParticipants r = new TLRPC.TL_privacyValueAllowChatParticipants();
+                    r.chats = ids;
+                    chatIds.addAll(ids);
+                    res.rules.add(r);
+                    break;
+                }
+                case "disallow_chats": {
+                    TLRPC.TL_privacyValueDisallowChatParticipants r = new TLRPC.TL_privacyValueDisallowChatParticipants();
+                    r.chats = ids;
+                    chatIds.addAll(ids);
+                    res.rules.add(r);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        res.users.addAll(loadUsers(userIds, me));
+        Map<Long, JSONObject> chats = loadChats(chatIds);
+        Map<Long, Integer> counts = memberCounts(chatIds);
+        for (JSONObject c : chats.values()) {
+            res.chats.add(buildChat(c, me, counts));
+        }
+        return res;
     }
 
     // ------------------------------------------------------------------ invite links
@@ -1041,6 +1239,10 @@ public class SupabaseTransport {
         msg.id = id;
         msg.date = (int) parseDate(m.getString("created_at"));
         msg.out = sender == me;
+        if (!m.isNull("edited_at")) {
+            msg.edit_date = (int) parseDate(m.getString("edited_at"));
+            msg.flags |= TLRPC.MESSAGE_FLAG_EDITED;
+        }
 
         if (chat) {
             long cid = m.getLong("chat_id");
@@ -1209,8 +1411,8 @@ public class SupabaseTransport {
 
     /** Highest message id I can see (row level security limits this to my chats and 1:1 messages). */
     private static int maxMessageId() throws Exception {
-        JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=id&order=id.desc&limit=1");
-        return rows.length() == 0 ? 0 : rows.getJSONObject(0).getInt("id");
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/messages?select=version&order=version.desc&limit=1");
+        return rows.length() == 0 ? 0 : rows.getJSONObject(0).getInt("version");
     }
 
     // ------------------------------------------------------------------ "realtime" (polling)

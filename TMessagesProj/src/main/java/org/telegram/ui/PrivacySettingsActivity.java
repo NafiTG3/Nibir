@@ -726,14 +726,14 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
         rowCount = 0;
 
         securitySectionRow = rowCount++;
-        passwordRow = rowCount++;
-        autoDeleteMesages = rowCount++;
+        passwordRow = -1;
+        autoDeleteMesages = -1;
         passcodeRow = rowCount++;
         if (getMessagesController().config.settingsDisplayPasskeys.get() && Build.VERSION.SDK_INT >= 28 && BuildVars.SUPPORTS_PASSKEYS) {
             passkeysRow = rowCount++;
         }
         emailLoginRow = -1; // Login Email option removed
-        blockedRow = rowCount++;
+        blockedRow = -1;
         if (currentPassword != null) {
             boolean hasEmail = currentPassword.login_email_pattern != null;
             if (SharedConfig.hasEmailLogin != hasEmail) {
@@ -741,8 +741,8 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                 SharedConfig.saveConfig();
             }
         }
-        sessionsRow = rowCount++;
-        sessionsDetailRow = rowCount++;
+        sessionsRow = -1;
+        sessionsDetailRow = -1;
 
         privacySectionRow = rowCount++;
         phoneNumberRow = rowCount++;
@@ -753,7 +753,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
         groupsDetailRow = -1;
         if (!getMessagesController().premiumFeaturesBlocked() || getUserConfig().isPremium()) {
             voicesRow = rowCount++;
-            noncontactsRow = rowCount++;
+            noncontactsRow = -1;
         } else {
             voicesRow = -1;
             noncontactsRow = -1;
@@ -766,24 +766,24 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
         privacyShadowRow = rowCount++;
 
         if (getMessagesController().config.autoarchiveAvailable.get() || getUserConfig().isPremium()) {
-            newChatsHeaderRow = rowCount++;
-            newChatsRow = rowCount++;
-            newChatsSectionRow = rowCount++;
+            newChatsHeaderRow = -1;
+            newChatsRow = -1;
+            newChatsSectionRow = -1;
         } else {
             newChatsHeaderRow = -1;
             newChatsRow = -1;
             newChatsSectionRow = -1;
         }
-        advancedSectionRow = rowCount++;
-        deleteAccountRow = rowCount++;
-        deleteAccountDetailRow = rowCount++;
-        botsSectionRow = rowCount++;
+        advancedSectionRow = -1;
+        deleteAccountRow = -1;
+        deleteAccountDetailRow = -1;
+        botsSectionRow = -1;
         if (getUserConfig().hasSecureData) {
             passportRow = rowCount++;
         } else {
             passportRow = -1;
         }
-        paymentsClearRow = rowCount++;
+        paymentsClearRow = -1;
         if (!biometryBots.isEmpty()) {
             botsBiometryRow = rowCount++;
         } else {
@@ -798,11 +798,11 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
             botsDetailRow = -1;
             botsAndWebsitesShadowRow = rowCount++;
         }
-        contactsSectionRow = rowCount++;
-        contactsDeleteRow = rowCount++;
-        contactsSyncRow = rowCount++;
-        contactsSuggestRow = rowCount++;
-        contactsDetailRow = rowCount++;
+        contactsSectionRow = -1;
+        contactsDeleteRow = -1;
+        contactsSyncRow = -1;
+        contactsSuggestRow = -1;
+        contactsDetailRow = -1;
         secretSectionRow = rowCount++;
         secretMapRow = rowCount++;
         secretWebpageRow = rowCount++;
