@@ -28,6 +28,21 @@ public class SupabaseClient {
     private static final String EMAIL_DOMAIN = "@users.nibir.app";
     private static final String PREFS = "supabase_session";
 
+    /** Account slot (0..N) the current background thread works for; defaults to the selected account. */
+    private static final ThreadLocal<Integer> ACCOUNT = new ThreadLocal<>();
+
+    static void useAccount(int account) {
+        ACCOUNT.set(account);
+    }
+
+    static void clearAccount() {
+        ACCOUNT.remove();
+    }
+
+    private static String prefsName(int account) {
+        return account == 0 ? PREFS : PREFS + "_" + account;
+    }
+
     public static class Session {
         public long userId;
         public String authId;
@@ -81,12 +96,12 @@ public class SupabaseClient {
         return len >= 7 && len <= 15 ? sb.toString() : null;
     }
 
-    public static void signUp(String phone, String password, String firstName, String lastName, Callback callback) {
-        run(callback, () -> authenticate(true, phone, password, firstName, lastName));
+    public static void signUp(int account, String phone, String password, String firstName, String lastName, Callback callback) {
+        run(account, callback, () -> authenticate(true, phone, password, firstName, lastName));
     }
 
-    public static void signIn(String phone, String password, Callback callback) {
-        run(callback, () -> authenticate(false, phone, password, "", ""));
+    public static void signIn(int account, String phone, String password, Callback callback) {
+        run(account, callback, () -> authenticate(false, phone, password, "", ""));
     }
 
     // ------------------------------------------------------------------ internals
@@ -95,10 +110,11 @@ public class SupabaseClient {
         Session run() throws Exception;
     }
 
-    private static void run(Callback callback, Work work) {
+    private static void run(int account, Callback callback, Work work) {
         Utilities.globalQueue.postRunnable(() -> {
             Session session = null;
             String error = null;
+            useAccount(account);
             try {
                 session = work.run();
             } catch (ApiException e) {
@@ -108,6 +124,8 @@ public class SupabaseClient {
             } catch (Exception e) {
                 FileLog.e(e);
                 error = "Something went wrong. Please try again.";
+            } finally {
+                clearAccount();
             }
             final Session s = session;
             final String err = error;
@@ -253,7 +271,7 @@ public class SupabaseClient {
     }
 
     private static void saveSession(Session s) {
-        SharedPreferences p = ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences p = prefs();
         p.edit()
                 .putLong("user_id", s.userId)
                 .putString("auth_id", s.authId)
@@ -266,7 +284,8 @@ public class SupabaseClient {
     // ------------------------------------------------------------------ signed-in REST access
 
     private static SharedPreferences prefs() {
-        return ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        Integer a = ACCOUNT.get();
+        return ApplicationLoader.applicationContext.getSharedPreferences(prefsName(a != null ? a : UserConfig.selectedAccount), Context.MODE_PRIVATE);
     }
 
     /** Supabase profile id of the signed-in user (0 if signed out). Also used as the Telegram user id. */
@@ -318,7 +337,8 @@ public class SupabaseClient {
         return new JSONArray(r.body);
     }
 
-    public static void clearSession() {
-        ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply();
+    /** Forget the saved login of one account slot (called when the user logs out of it). */
+    public static void clearSession(int account) {
+        ApplicationLoader.applicationContext.getSharedPreferences(prefsName(account), Context.MODE_PRIVATE).edit().clear().apply();
     }
 }

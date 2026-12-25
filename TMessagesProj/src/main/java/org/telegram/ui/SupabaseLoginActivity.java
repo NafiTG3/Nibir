@@ -36,6 +36,18 @@ public class SupabaseLoginActivity extends BaseFragment {
 
     private boolean signUpMode = false;
     private boolean busy = false;
+    private boolean newAccount = false;
+
+    public SupabaseLoginActivity() {
+        super();
+    }
+
+    /** Used by "Add account": the login is stored in the given free account slot. */
+    public SupabaseLoginActivity(int account) {
+        super();
+        currentAccount = account;
+        newAccount = true;
+    }
 
     private EditText phoneField;
     private EditText firstNameField;
@@ -213,9 +225,9 @@ public class SupabaseLoginActivity extends BaseFragment {
             }
         };
         if (signUpMode) {
-            SupabaseClient.signUp(phone, password, first, last, callback);
+            SupabaseClient.signUp(currentAccount, phone, password, first, last, callback);
         } else {
-            SupabaseClient.signIn(phone, password, callback);
+            SupabaseClient.signIn(currentAccount, phone, password, callback);
         }
     }
 
@@ -242,13 +254,27 @@ public class SupabaseLoginActivity extends BaseFragment {
         MessagesController.getInstance(currentAccount).putUser(user, false);
 
         AndroidUtilities.setLightStatusBar(getParentActivity(), false);
+        org.telegram.messenger.SupabaseTransport.startPolling();
+        if (newAccount && getParentActivity() instanceof LaunchActivity) {
+            // "Add account": switch to the new account and close this screen, like Telegram's own login does.
+            newAccount = false;
+            ((LaunchActivity) getParentActivity()).switchToAccount(currentAccount, true, obj -> {
+                Bundle args = new Bundle();
+                args.putBoolean("afterSignup", afterSignup);
+                MainTabsActivity mainTabsActivity = new MainTabsActivity();
+                mainTabsActivity.prepareDialogsActivity(args);
+                return mainTabsActivity;
+            });
+            finishFragment();
+            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.mainUserInfoChanged);
+            return;
+        }
         Bundle args = new Bundle();
         args.putBoolean("afterSignup", afterSignup);
         MainTabsActivity mainTabsActivity = new MainTabsActivity();
         mainTabsActivity.prepareDialogsActivity(args);
         presentFragment(mainTabsActivity, true);
         NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.mainUserInfoChanged);
-        org.telegram.messenger.SupabaseTransport.startPolling();
     }
 
     @Override

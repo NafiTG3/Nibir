@@ -66,6 +66,9 @@ ConnectionSocket::~ConnectionSocket() {
 }
 
 void ConnectionSocket::openConnection(std::string address, uint16_t port, std::string secret, bool ipv6, int32_t networkType) {
+    // This app never connects to Telegram's servers (all data lives on Supabase).
+    if (LOGS_ENABLED) DEBUG_D("connection(%p) blocked: Telegram network is disabled", this);
+    return;
     currentNetworkType = networkType;
     isIpv6 = ipv6;
     currentAddress = address;

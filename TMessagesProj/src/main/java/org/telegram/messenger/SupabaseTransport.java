@@ -67,6 +67,7 @@ public class SupabaseTransport {
         Utilities.globalQueue.postRunnable(() -> {
             TLObject response = null;
             TLRPC.TL_error error = null;
+            SupabaseClient.useAccount(account);
             try {
                 response = dispatch(account, req);
             } catch (RpcError e) {
@@ -78,6 +79,8 @@ public class SupabaseTransport {
             } catch (Exception e) {
                 FileLog.e(e);
                 error = error(500, "INTERNAL_ERROR");
+            } finally {
+                SupabaseClient.clearAccount();
             }
             final TLObject resp = response;
             final TLRPC.TL_error err = error;
@@ -129,6 +132,21 @@ public class SupabaseTransport {
             return checkUsername(me, ((TL_account.checkUsername) req).username);
         } else if (req instanceof TL_account.updateUsername) {
             return updateUsername(((TL_account.updateUsername) req).username);
+        } else if (req instanceof TLRPC.TL_channels_checkUsername) {
+            TLRPC.TL_channels_checkUsername r = (TLRPC.TL_channels_checkUsername) req;
+            return usernameAvailable(r.username, r.channel.channel_id);
+        } else if (req instanceof TLRPC.TL_channels_updateUsername) {
+            TLRPC.TL_channels_updateUsername r = (TLRPC.TL_channels_updateUsername) req;
+            return updateChatUsername(r.channel.channel_id, r.username);
+        } else if (req instanceof TLRPC.TL_messages_exportChatInvite) {
+            return exportInvite(me, target(((TLRPC.TL_messages_exportChatInvite) req).peer, me));
+        } else if (req instanceof TLRPC.TL_messages_getExportedChatInvites) {
+            TLRPC.TL_messages_getExportedChatInvites r = (TLRPC.TL_messages_getExportedChatInvites) req;
+            return listInvites(me, target(r.peer, me), r.revoked);
+        } else if (req instanceof TLRPC.TL_messages_checkChatInvite) {
+            return checkInvite(me, ((TLRPC.TL_messages_checkChatInvite) req).hash);
+        } else if (req instanceof TLRPC.TL_messages_importChatInvite) {
+            return importInvite(me, ((TLRPC.TL_messages_importChatInvite) req).hash);
         } else if (req instanceof TLRPC.TL_messages_createChat) {
             TLRPC.TL_messages_createChat r = (TLRPC.TL_messages_createChat) req;
             return invited(createChatCommon(me, "group", r.title, "", inputUserIds(r.users, me)));
@@ -246,7 +264,7 @@ public class SupabaseTransport {
                 d.read_outbox_max_id = 0;
                 res.chats.add(buildChat(c, me, counts));
                 res.messages.add(buildMessage(m, me, d.read_inbox_max_id, 0, kind));
-                userIds.add(m.getLong("sender_id"));
+                collectUsers(m, userIds);
             } else {
                 Integer in = readInbox.get(key);
                 Integer out = readOutbox.get(key);
@@ -304,7 +322,7 @@ public class SupabaseTransport {
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject m = rows.getJSONObject(i);
                 list.add(buildMessage(m, me, in == null ? 0 : in, 0, kind));
-                ids.add(m.getLong("sender_id"));
+                collectUsers(m, ids);
             }
             res.chats.add(buildChat(c, me, counts));
         } else {
@@ -444,7 +462,7 @@ public class SupabaseTransport {
                 }
                 Integer in = chatRead.get(cid);
                 diff.new_messages.add(buildMessage(m, me, in == null ? 0 : in, 0, c.getString("kind")));
-                ids.add(m.getLong("sender_id"));
+                collectUsers(m, ids);
             } else {
                 long peer = peerOf(m, me);
                 Integer in = readInbox.get(peer);
@@ -581,6 +599,13 @@ public class SupabaseTransport {
         full.read_inbox_max_id = read == null ? 0 : read;
         full.read_outbox_max_id = 0;
         full.unread_count = 0;
+
+        JSONArray invites = SupabaseClient.restArray("/rest/v1/chat_invites?select=code,creator_id,created_at,revoked&chat_id=eq."
+                + chatId + "&revoked=eq.false&order=created_at.desc&limit=1");
+        if (invites.length() > 0) {
+            JSONObject inv = invites.getJSONObject(0);
+            full.exported_invite = inviteObject(inv.getString("code"), inv.getLong("creator_id"), inv.getString("created_at"), false);
+        }
 
         TLRPC.TL_messages_chatFull res = new TLRPC.TL_messages_chatFull();
         res.full_chat = full;
@@ -725,12 +750,112 @@ public class SupabaseTransport {
 
     /** true = free (or already mine), false = taken. */
     private static TLObject checkUsername(long me, String raw) throws Exception {
+        return usernameAvailable(raw, 0);
+    }
+
+    /** One shared name space for people, groups and channels. chatId 0 = checking for my own profile. */
+    private static TLObject usernameAvailable(String raw, long chatId) throws Exception {
         String name = cleanUsername(raw);
-        JSONArray rows = SupabaseClient.restArray("/rest/v1/profiles?select=id&username=eq." + URLEncoder.encode(name, "UTF-8") + "&limit=1");
-        if (rows.length() == 0 || rows.getJSONObject(0).getLong("id") == me) {
-            return new TLRPC.TL_boolTrue();
+        JSONObject body = new JSONObject();
+        body.put("p_name", name);
+        if (chatId != 0) {
+            body.put("p_for_chat", chatId);
         }
-        return new TLRPC.TL_boolFalse();
+        String answer = rpcRaw("username_available", body).trim();
+        return "true".equals(answer) ? new TLRPC.TL_boolTrue() : new TLRPC.TL_boolFalse();
+    }
+
+    private static TLObject updateChatUsername(long chatId, String raw) throws Exception {
+        String name = raw == null ? "" : raw.trim();
+        JSONObject body = new JSONObject();
+        body.put("p_chat", chatId);
+        body.put("p_username", name.isEmpty() ? JSONObject.NULL : cleanUsername(name));
+        rpc("set_chat_username", body);
+        return new TLRPC.TL_boolTrue();
+    }
+
+    // ------------------------------------------------------------------ invite links
+
+    private static final String INVITE_PREFIX = "https://t.me/+";
+
+    private static TLRPC.TL_chatInviteExported inviteObject(String code, long adminId, String createdAt, boolean revoked) {
+        TLRPC.TL_chatInviteExported i = new TLRPC.TL_chatInviteExported();
+        i.link = INVITE_PREFIX + code;
+        i.admin_id = adminId;
+        i.date = (int) parseDate(createdAt);
+        i.permanent = true;
+        i.revoked = revoked;
+        return i;
+    }
+
+    private static TLObject exportInvite(long me, Target t) throws Exception {
+        if (!t.chat) {
+            throw new RpcError(400, "PEER_ID_INVALID");
+        }
+        JSONObject body = new JSONObject();
+        body.put("p_chat", t.id);
+        String code = rpc("create_chat_invite", body).getString("code");
+        return inviteObject(code, me, java.time.OffsetDateTime.now().toString(), false);
+    }
+
+    private static TLObject listInvites(long me, Target t, boolean revoked) throws Exception {
+        if (!t.chat) {
+            throw new RpcError(400, "PEER_ID_INVALID");
+        }
+        JSONArray rows = SupabaseClient.restArray("/rest/v1/chat_invites?select=code,creator_id,created_at,revoked&chat_id=eq." + t.id
+                + "&revoked=eq." + revoked + "&order=created_at.desc&limit=50");
+        TLRPC.TL_messages_exportedChatInvites res = new TLRPC.TL_messages_exportedChatInvites();
+        res.invites = new ArrayList<>();
+        res.users = new ArrayList<>();
+        Set<Long> ids = new HashSet<>();
+        ids.add(me);
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject r = rows.getJSONObject(i);
+            res.invites.add(inviteObject(r.getString("code"), r.getLong("creator_id"), r.getString("created_at"), r.getBoolean("revoked")));
+            ids.add(r.getLong("creator_id"));
+        }
+        res.count = res.invites.size();
+        res.users.addAll(loadUsers(ids, me));
+        return res;
+    }
+
+    private static TLObject checkInvite(long me, String hash) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("p_code", hash == null ? "" : hash);
+        JSONObject info = rpc("check_chat_invite", body);
+        long chatId = info.getLong("chat_id");
+        if (info.getBoolean("already_member")) {
+            JSONObject c = chatRow(chatId);
+            TLRPC.TL_chatInviteAlready already = new TLRPC.TL_chatInviteAlready();
+            already.chat = buildChat(c, me, memberCounts(Collections.singleton(chatId)));
+            return already;
+        }
+        String kind = info.getString("kind");
+        TLRPC.TL_chatInvite invite = new TLRPC.TL_chatInvite();
+        invite.channel = !"group".equals(kind);
+        invite.broadcast = "channel".equals(kind);
+        invite.megagroup = "supergroup".equals(kind);
+        invite.title = info.getString("title");
+        invite.about = info.optString("about", "");
+        invite.photo = new TLRPC.TL_photoEmpty();
+        invite.participants_count = info.getInt("members");
+        invite.participants = new ArrayList<>();
+        return invite;
+    }
+
+    private static TLObject importInvite(long me, String hash) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("p_code", hash == null ? "" : hash);
+        long chatId = rpc("join_chat_by_invite", body).getLong("chat_id");
+        JSONObject c = chatRow(chatId);
+        TLRPC.TL_updates updates = emptyUpdates();
+        updates.chats.add(buildChat(c, me, memberCounts(Collections.singleton(chatId))));
+        Set<Long> ids = new HashSet<>();
+        ids.add(me);
+        updates.users.addAll(loadUsers(ids, me));
+        TLRPC.TL_chatInviteJoinResultOk ok = new TLRPC.TL_chatInviteJoinResultOk();
+        ok.updates = updates;
+        return ok;
     }
 
     private static TLObject updateUsername(String raw) throws Exception {
@@ -753,12 +878,12 @@ public class SupabaseTransport {
 
     // ------------------------------------------------------------------ helpers
 
-    private static JSONObject rpc(String fn, JSONObject body) throws Exception {
+    private static String rpcRaw(String fn, JSONObject body) throws Exception {
         SupabaseClient.Response r = SupabaseClient.rest("POST", "/rest/v1/rpc/" + fn, body.toString(), null);
         String text = r.body == null ? "" : r.body;
         if (r.code < 200 || r.code >= 300) {
             if (r.code == 404 || text.contains("PGRST202")) {
-                throw new RpcError(500, "SERVER_NOT_READY_RUN_004_SQL");
+                throw new RpcError(500, "SERVER_NOT_READY_RUN_SCHEMA_SQL");
             }
             String msg = "";
             try {
@@ -767,7 +892,23 @@ public class SupabaseTransport {
             }
             throw new RpcError(400, msg.isEmpty() ? "REQUEST_FAILED" : msg);
         }
+        return text;
+    }
+
+    private static JSONObject rpc(String fn, JSONObject body) throws Exception {
+        String text = rpcRaw(fn, body);
         return text.trim().startsWith("{") ? new JSONObject(text) : new JSONObject();
+    }
+
+    /** Adds the sender and, for "added to the group" service messages, the added user. */
+    private static void collectUsers(JSONObject m, Set<Long> ids) throws Exception {
+        ids.add(m.getLong("sender_id"));
+        if (!m.isNull("action") && "add".equals(m.optString("action"))) {
+            try {
+                ids.add(Long.parseLong(m.getString("text").trim()));
+            } catch (NumberFormatException ignore) {
+            }
+        }
     }
 
     private static boolean isChatRow(JSONObject m) {
@@ -859,7 +1000,27 @@ public class SupabaseTransport {
         TLRPC.Message msg;
         if (!action.isEmpty()) {
             TLRPC.TL_messageService s = new TLRPC.TL_messageService();
-            if ("group".equals(kind)) {
+            if ("add".equals(action)) {
+                TLRPC.TL_messageActionChatAddUser a = new TLRPC.TL_messageActionChatAddUser();
+                a.users = new ArrayList<>();
+                try {
+                    a.users.add(Long.parseLong(text.trim()));
+                } catch (NumberFormatException e) {
+                    a.users.add(sender);
+                }
+                s.action = a;
+            } else if ("join".equals(action)) {
+                if ("group".equals(kind)) {
+                    TLRPC.TL_messageActionChatJoinedByLink a = new TLRPC.TL_messageActionChatJoinedByLink();
+                    a.inviter_id = sender;
+                    s.action = a;
+                } else {
+                    TLRPC.TL_messageActionChatAddUser a = new TLRPC.TL_messageActionChatAddUser();
+                    a.users = new ArrayList<>();
+                    a.users.add(sender);
+                    s.action = a;
+                }
+            } else if ("group".equals(kind)) {
                 TLRPC.TL_messageActionChatCreate a = new TLRPC.TL_messageActionChatCreate();
                 a.title = text;
                 a.users = new ArrayList<>();
@@ -1083,6 +1244,7 @@ public class SupabaseTransport {
         }
         pollInFlight = true;
         Utilities.globalQueue.postRunnable(() -> {
+            SupabaseClient.useAccount(account);
             try {
                 int remote = maxMessageId();
                 int local = MessagesStorage.getInstance(account).getLastPtsValue();
@@ -1093,6 +1255,7 @@ public class SupabaseTransport {
             } catch (Exception ignore) {
                 // offline or token problem: try again on the next tick
             } finally {
+                SupabaseClient.clearAccount();
                 pollInFlight = false;
             }
         });

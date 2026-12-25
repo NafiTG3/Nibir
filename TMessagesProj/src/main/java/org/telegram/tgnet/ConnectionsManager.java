@@ -842,7 +842,9 @@ public class ConnectionsManager extends BaseController {
                 getContactsController().checkContacts();
             }
             lastPauseTime = 0;
-            native_resumeNetwork(currentAccount, false);
+            if (SupabaseClient.TELEGRAM_NETWORK_ENABLED) {
+                native_resumeNetwork(currentAccount, false);
+            }
         }
     }
 
@@ -888,6 +890,9 @@ public class ConnectionsManager extends BaseController {
     }
 
     public static void onLogout(final int currentAccount) {
+        if (!SupabaseClient.TELEGRAM_NETWORK_ENABLED) {
+            return;   // accounts live on Supabase: a Telegram "auth key" error must never sign the user out
+        }
         AndroidUtilities.runOnUIThread(() -> {
             AccountInstance accountInstance = AccountInstance.getInstance(currentAccount);
             if (accountInstance.getUserConfig().getClientUserId() != 0) {
