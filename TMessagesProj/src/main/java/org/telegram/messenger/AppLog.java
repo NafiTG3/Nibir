@@ -100,7 +100,7 @@ public class AppLog {
             initialized = true;
         }
         installCrashHandler();
-        write("INFO", "app", "---- app started, version " + BuildVars.BUILD_VERSION_STRING + " ----", null);
+        write("INFO", "app", "---- app started, version " + appVersion() + " ----", null);
     }
 
     private static void installCrashHandler() {
@@ -217,6 +217,18 @@ public class AppLog {
         write("INFO", "app", "Log cleared", null);
     }
 
+    /** Version name and code of the installed app, read from the package info. */
+    private static String appVersion() {
+        try {
+            Context ctx = ApplicationLoader.applicationContext;
+            android.content.pm.PackageInfo info = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            long code = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+            return info.versionName + " (code " + code + ")";
+        } catch (Throwable e) {
+            return String.valueOf(BuildVars.BUILD_VERSION_STRING);
+        }
+    }
+
     /** Builds the file that is shared: a short device header, then the whole log. */
     public static File exportFile() throws IOException {
         ensureInit();
@@ -224,7 +236,7 @@ public class AppLog {
         StringBuilder h = new StringBuilder();
         h.append("App log export\n");
         h.append("Exported: ").append(new Date()).append('\n');
-        h.append("App version: ").append(BuildVars.BUILD_VERSION_STRING).append(" (code ").append(BuildVars.BUILD_VERSION).append(")\n");
+        h.append("App version: ").append(appVersion()).append('\n');
         h.append("Android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
         h.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         h.append("Server configured: ").append(SupabaseClient.isConfigured() ? "yes" : "no").append('\n');
