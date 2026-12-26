@@ -923,6 +923,9 @@ public class ConnectionsManager extends BaseController {
     }
 
     public static void onRequestNewServerIpAndPort(final int second, final int currentAccount) {
+        if (!SupabaseClient.TELEGRAM_NETWORK_ENABLED) {
+            return;   // no Telegram servers here, so never look up their addresses
+        }
         Utilities.globalQueue.postRunnable(() -> {
             boolean networkOnline = ApplicationLoader.isNetworkOnline();
             Utilities.stageQueue.postRunnable(() -> {

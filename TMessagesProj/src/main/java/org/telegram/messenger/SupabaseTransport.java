@@ -76,7 +76,9 @@ public class SupabaseTransport {
                 AppLog.d("transport", name + " ok (" + (System.currentTimeMillis() - startedAt) + " ms)");
             } catch (RpcError e) {
                 error = error(e.code, e.getMessage());
-                if ("METHOD_NOT_SUPPORTED".equals(e.getMessage())) {
+                if (e.code == 401) {
+                    AppLog.once("transport", "401-" + account, "Account slot " + account + " has no server login (401 " + e.getMessage() + ")");
+                } else if ("METHOD_NOT_SUPPORTED".equals(e.getMessage())) {
                     AppLog.once("unsupported", name, "Not supported by the server yet: " + name);
                 } else {
                     AppLog.w("transport", name + " -> " + e.code + " " + e.getMessage());
@@ -1027,6 +1029,13 @@ public class SupabaseTransport {
             JSONObject r = rows.getJSONObject(i);
             res.invites.add(inviteObject(r.getString("code"), r.getLong("creator_id"), r.getString("created_at"), r.getBoolean("revoked")));
             ids.add(r.getLong("creator_id"));
+        }
+        if (res.invites.isEmpty() && !revoked) {
+            // The app takes invites.get(0) without checking, so a chat must always have a link. Create it now.
+            JSONObject body = new JSONObject();
+            body.put("p_chat", t.id);
+            String code = rpc("create_chat_invite", body).getString("code");
+            res.invites.add(inviteObject(code, me, java.time.OffsetDateTime.now().toString(), false));
         }
         res.count = res.invites.size();
         res.users.addAll(loadUsers(ids, me));
